@@ -14,9 +14,11 @@
 //! z prośbą o zgodę. CLI (`luna-security status/allow/deny/...`) czyta i pisze te
 //! same pliki — nie trzeba D-Busa, a format jest łatwy do testowania.
 //!
-//! **Ważne:** to jest monitor i rejestr zgód, a nie firewall. Odmowa oznacza
-//! „nie zgadzam się” (wpis w polityce + alert), ale nie blokuje pakietów.
-//! Egzekwowanie ruchu (nftables/BPF) to osobny etap — patrz `docs/security.md`.
+//! **Ważne:** daemon jest jednocześnie rejestrem zgód i strażnikiem polityk.
+//! Warstwa [`enforce`] egzekwuje `deny` (cgroup v2 + nftables dla sieci,
+//! `pw-cli`/`wpctl` i sygnały dla mikrofonu/kamery), a przy braku uprawnień
+//! degraduje się do monitora bez wywracania procesu — szczegóły w
+//! `docs/security.md`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
@@ -25,6 +27,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use libluna_core::config::{config_file, save_atomic};
+
+pub mod enforce;
 
 /// Uprawnienie monitorowane przez daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -179,6 +183,44 @@ pub fn decision_path() -> Option<PathBuf> {
 
 pub fn ready_path() -> Option<PathBuf> {
     Some(runtime_dir()?.join("ready"))
+}
+
+/// PID-y tymczasowo wstrzymane przez tryb „freeze on ask” — trzymane na dysku,
+/// żeby restart daemona nigdy nie zostawił procesów w stanie `SIGSTOP`.
+pub fn frozen_path() -> Option<PathBuf> {
+    Some(runtime_dir()?.join("frozen"))
+}
+
+/// Systemowy włącznik monitora (`/etc/luna/security.enabled`).
+///
+/// Plik jest własnością roota, więc przełączanie go z Ustawień przechodzi przez
+/// autoryzację administratora (`sudo`/polkit). `LUNA_SECURITY_FLAG` pozwala
+/// wskazać inną ścieżkę w testach i podglądzie — bez tego nie ruszamy systemu.
+pub fn system_flag_path() -> PathBuf {
+    std::env::var_os("LUNA_SECURITY_FLAG")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/etc/luna/security.enabled"))
+}
+
+fn parse_enabled_flag(text: &str) -> bool {
+    !matches!(
+        text.trim().to_ascii_lowercase().as_str(),
+        "0" | "off" | "false" | "no" | "disabled" | "wyłączony" | "wylaczony"
+    )
+}
+
+/// Czy monitor jest włączony systemowo. Brak pliku = włączony (wsteczna zgodność).
+pub fn system_enabled() -> bool {
+    match std::fs::read_to_string(system_flag_path()) {
+        Ok(text) => parse_enabled_flag(&text),
+        Err(_) => true,
+    }
+}
+
+/// Zapisuje systemowy włącznik. Wymaga roota — wywoływane przez `luna-security set-enabled`.
+pub fn set_system_enabled(enabled: bool) -> io::Result<()> {
+    save_atomic(system_flag_path().as_path(), if enabled { "1\n" } else { "0\n" })
 }
 
 /// Znacznik modyfikacji pliku stanu (powłoka odświeża UI tylko po zmianie).
@@ -349,6 +391,8 @@ pub fn read_decisions() -> Vec<Decision> {
 pub struct Policy {
     allow: BTreeMap<String, BTreeSet<Capability>>,
     deny: BTreeMap<String, BTreeSet<Capability>>,
+    /// Wstrzymuj proces (`SIGSTOP`), gdy pojawi się prośba o mic/kamerę.
+    freeze_on_ask: bool,
 }
 
 impl Policy {
@@ -376,20 +420,27 @@ impl Policy {
                 continue;
             };
             let (key, value) = (key.trim(), value.trim());
-            let Some((app, caps)) = value.split_once(':') else {
-                continue;
-            };
-            let app = app.trim().to_owned();
-            let caps = Capability::parse_list(caps);
-            if app.is_empty() || caps.is_empty() {
-                continue;
-            }
             match key {
-                "allow" => {
-                    p.allow.entry(app).or_default().extend(caps);
+                "freeze_on_ask" => {
+                    p.freeze_on_ask = matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on" | "tak"
+                    );
                 }
-                "deny" => {
-                    p.deny.entry(app).or_default().extend(caps);
+                "allow" | "deny" => {
+                    let Some((app, caps)) = value.split_once(':') else {
+                        continue;
+                    };
+                    let app = app.trim().to_owned();
+                    let caps = Capability::parse_list(caps);
+                    if app.is_empty() || caps.is_empty() {
+                        continue;
+                    }
+                    if key == "allow" {
+                        p.allow.entry(app).or_default().extend(caps);
+                    } else {
+                        p.deny.entry(app).or_default().extend(caps);
+                    }
                 }
                 _ => {}
             }
@@ -407,6 +458,9 @@ impl Policy {
         }
         for (app, caps) in &self.deny {
             out.push_str(&format!("deny={app}:{}\n", join_caps(caps)));
+        }
+        if self.freeze_on_ask {
+            out.push_str("freeze_on_ask=true\n");
         }
         out
     }
@@ -442,6 +496,15 @@ impl Policy {
     pub fn clear(&mut self, app: &str) {
         self.allow.remove(app);
         self.deny.remove(app);
+    }
+
+    /// Czy tryb „freeze on ask” jest włączony.
+    pub fn freeze_on_ask(&self) -> bool {
+        self.freeze_on_ask
+    }
+
+    pub fn set_freeze_on_ask(&mut self, enabled: bool) {
+        self.freeze_on_ask = enabled;
     }
 
     pub fn entries(&self) -> Vec<(bool, String, BTreeSet<Capability>)> {
@@ -575,6 +638,8 @@ pub struct Observation {
 /// Strumień PipeWire zgłoszony przez `pw-dump`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipewireStream {
+    /// Identyfikator węzła w PipeWire (`pw-dump` → `id`), cel `pw-cli destroy`.
+    pub node_id: u64,
     pub pid: Option<u32>,
     pub name: Option<String>,
     pub capability: Capability,
@@ -601,6 +666,7 @@ pub fn pipewire_streams() -> Vec<PipewireStream> {
         if node.get("type").and_then(|v| v.as_str()) != Some("PipeWire:Interface:Node") {
             continue;
         }
+        let node_id = node.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
         let props = node
             .get("info")
             .and_then(|v| v.get("props"))
@@ -631,6 +697,7 @@ pub fn pipewire_streams() -> Vec<PipewireStream> {
             .and_then(|v| v.as_str())
             .map(str::to_owned);
         out.push(PipewireStream {
+            node_id,
             pid,
             name,
             capability,
@@ -1129,6 +1196,27 @@ mod tests {
         assert!(p.denies("firefox", Capability::Network));
         let parsed = Policy::parse(&p.to_text());
         assert_eq!(parsed, p);
+    }
+
+    #[test]
+    fn system_enabled_flag_parsing() {
+        assert!(parse_enabled_flag("1"));
+        assert!(parse_enabled_flag("on"));
+        assert!(parse_enabled_flag(""));
+        for off in ["0", "off", "false", "no", "disabled", "wyłączony"] {
+            assert!(!parse_enabled_flag(off), "{off}");
+        }
+    }
+
+    #[test]
+    fn policy_freeze_on_ask_roundtrip() {
+        let mut p = Policy::default();
+        assert!(!p.freeze_on_ask());
+        p.set_freeze_on_ask(true);
+        let parsed = Policy::parse(&p.to_text());
+        assert!(parsed.freeze_on_ask());
+        // Stary format bez klucza nadal się parsuje.
+        assert!(!Policy::parse("allow=firefox:network\n").freeze_on_ask());
     }
 
     #[test]

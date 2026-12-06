@@ -127,6 +127,36 @@ impl TrayBus {
         Some(Self { items, conn })
     }
 
+    /// Whether this connection still owns `org.kde.StatusNotifierWatcher`.
+    ///
+    /// A D-Bus restart or a stolen/expired name leaves the connection alive but
+    /// the tray empty; the panel uses this to rebuild the watcher.
+    ///
+    /// Czy to połączenie nadal posiada nazwę watchera tray’a. Po restarcie
+    /// magistrali albo utracie nazwy panel odbudowuje watcher.
+    pub fn is_healthy(&self) -> bool {
+        if self.conn.is_closed() {
+            return false;
+        }
+        let Some(unique) = self.conn.unique_name().map(ToString::to_string) else {
+            return false;
+        };
+        let Ok(reply) = self.conn.call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "GetNameOwner",
+            &("org.kde.StatusNotifierWatcher",),
+        ) else {
+            return false;
+        };
+        reply
+            .body()
+            .deserialize::<String>()
+            .map(|owner| owner == unique)
+            .unwrap_or(false)
+    }
+
     /// Migawka pozycji do narysowania (kolejność = kolejność rejestracji).
     ///
     /// `Passive` jest zgodnie z SNI stanem „nie pokazuj” — takie pozycje

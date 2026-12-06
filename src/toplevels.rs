@@ -30,6 +30,8 @@ pub struct Task {
     pub active: bool,
     /// Czy okno jest zminimalizowane (wtedy menu pokazuje „Pokaż” zamiast „Schowaj”).
     pub minimized: bool,
+    /// Czy okno jest zmaksymalizowane (wtedy menu pokazuje „Przywróć”).
+    pub maximized: bool,
 }
 
 #[derive(Default)]
@@ -204,6 +206,7 @@ impl Toplevels {
                 app_id: e.app_id.clone(),
                 active: e.states.contains(&ST_ACTIVATED),
                 minimized: e.states.contains(&ST_MINIMIZED),
+                maximized: e.states.contains(&ST_MAXIMIZED),
             })
             .collect()
     }
@@ -214,14 +217,21 @@ impl Toplevels {
         {
             let s = self.shared.lock().unwrap();
             let live = Self::live_ids(&s);
-            if let (Some(id), Some(seat)) = (live.get(index), s.seat.as_ref()) {
-                if let Some(entry) = s.map.get(id) {
-                    if let Some(h) = entry.proxy.as_ref() {
-                        if entry.states.contains(&ST_ACTIVATED) {
-                            let _ = h.set_minimized();
-                        } else {
-                            let _ = h.activate(seat);
-                        }
+            if let Some(entry) = live.get(index).and_then(|id| s.map.get(id)) {
+                if let Some(h) = entry.proxy.as_ref() {
+                    // A minimized window restores; an active one minimizes;
+                    // anything else gets focus. Minimize/unminimize do not need
+                    // the seat, so a missing seat cannot block them.
+                    //
+                    // Zminimalizowane okno przywracamy; aktywne minimalizujemy;
+                    // pozostałe dostają focus. Minimalizacja nie wymaga seat,
+                    // więc brak seat nie blokuje jej.
+                    if entry.states.contains(&ST_MINIMIZED) {
+                        let _ = h.unset_minimized();
+                    } else if entry.states.contains(&ST_ACTIVATED) {
+                        let _ = h.set_minimized();
+                    } else if let Some(seat) = s.seat.as_ref() {
+                        let _ = h.activate(seat);
                     }
                 }
             }
@@ -255,6 +265,27 @@ impl Toplevels {
                             let _ = h.unset_minimized();
                         }
                         let _ = h.activate(seat);
+                    }
+                }
+            }
+        }
+        let _ = self.conn.flush();
+    }
+
+    /// Maksymalizuje albo przywraca okno o indeksie `index`.
+    ///
+    /// `maximized = true` wysyła `set_maximized`, a `false` — `unset_maximized`.
+    /// Kompozytor robi resztę (rozmiar, zapamiętanie pozycji itd.).
+    pub fn set_maximized(&self, index: usize, maximized: bool) {
+        {
+            let s = self.shared.lock().unwrap();
+            let live = Self::live_ids(&s);
+            if let Some(id) = live.get(index) {
+                if let Some(h) = s.map.get(id).and_then(|e| e.proxy.as_ref()) {
+                    if maximized {
+                        h.set_maximized();
+                    } else {
+                        h.unset_maximized();
                     }
                 }
             }

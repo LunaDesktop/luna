@@ -10,6 +10,7 @@
 //! luna-security reset <app>         # usuwa politykę aplikacji
 //! luna-security log [n]             # ostatnie wpisy dziennika
 //! luna-security scan                # jednorazowy skan (bez zapisu)
+//! luna-security set-enabled on|off  # systemowy włącznik (wymaga roota)
 //! ```
 //!
 //! `allow`/`deny` zapisują `~/.config/luna/security.conf`; decyzje z modala
@@ -17,18 +18,30 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
+use std::ffi::CString;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::time::{Duration, Instant};
 
+use luna::security::enforce::Enforcer;
 use luna::security::{
     self, Activity, AppMap, Capability, PipewireStream, Policy, Prompt, Snapshot, Status,
 };
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
+static WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn on_stop(_: libc::c_int) {
     RUNNING.store(false, Ordering::Relaxed);
+    let fd = WAKE_FD.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let byte = 1u8;
+        // `write` jest async-signal-safe; budzi `poll`, nie tylko flagę.
+        unsafe {
+            libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
+        }
+    }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -46,6 +59,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some("reset") => cmd_reset(&args),
         Some("log") => cmd_log(&args),
         Some("scan") => cmd_scan(),
+        Some("set-enabled") => cmd_set_enabled(&args),
+        Some("enable") => cmd_set_enabled_value(true),
+        Some("disable") => cmd_set_enabled_value(false),
         Some("-h") | Some("--help") | Some("help") => {
             usage();
             Ok(())
@@ -75,7 +91,8 @@ fn usage() {
            luna-security deny <app> [cap]\n\
            luna-security reset <app>          usuń politykę aplikacji\n\
            luna-security log [n]              ostatnie wpisy (domyślnie 40)\n\
-           luna-security scan                 jednorazowy skan\n"
+           luna-security scan                 jednorazowy skan\n\
+           luna-security set-enabled on|off   systemowy włącznik (wymaga roota)\n"
     );
 }
 
@@ -86,6 +103,15 @@ fn cmd_status(json: bool) -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
     println!("Luna Security — status");
+    println!(
+        "  Monitor: {} ({})",
+        if security::system_enabled() {
+            "włączony"
+        } else {
+            "wyłączony"
+        },
+        security::system_flag_path().display()
+    );
     if snap.activities.is_empty() {
         println!("  Aktywne: brak");
     } else {
@@ -238,6 +264,28 @@ fn cmd_log(args: &[String]) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn cmd_set_enabled(args: &[String]) -> Result<(), Box<dyn Error>> {
+    let value = match args.get(1).map(String::as_str) {
+        Some("on") | Some("enable") | Some("true") | Some("1") => true,
+        Some("off") | Some("disable") | Some("false") | Some("0") => false,
+        _ => {
+            eprintln!("użycie: luna-security set-enabled on|off");
+            std::process::exit(2);
+        }
+    };
+    cmd_set_enabled_value(value)
+}
+
+fn cmd_set_enabled_value(enabled: bool) -> Result<(), Box<dyn Error>> {
+    security::set_system_enabled(enabled)?;
+    println!(
+        "luna-security: monitor {} ({})",
+        if enabled { "włączony" } else { "wyłączony" },
+        security::system_flag_path().display()
+    );
+    Ok(())
+}
+
 fn cmd_scan() -> Result<(), Box<dyn Error>> {
     let obs: Vec<_> = security::scan_all()
         .into_iter()
@@ -336,8 +384,12 @@ struct Daemon {
     last_seen: HashMap<String, u64>,
     last_status: HashMap<(String, Capability), Status>,
     pipewire: Vec<PipewireStream>,
-    ticks: u64,
     last_state: String,
+    last_map_at: Option<Instant>,
+    last_pipewire_at: Option<Instant>,
+    enforce: Enforcer,
+    /// Ostatnio odczytany stan systemowego włącznika.
+    enabled: bool,
 }
 
 impl Daemon {
@@ -350,19 +402,41 @@ impl Daemon {
             last_seen: HashMap::new(),
             last_status: HashMap::new(),
             pipewire: Vec::new(),
-            ticks: 0,
             last_state: String::new(),
+            last_map_at: None,
+            last_pipewire_at: None,
+            enforce: Enforcer::new(),
+            enabled: security::system_enabled(),
         }
     }
 
     fn tick(&mut self) {
-        self.ticks = self.ticks.wrapping_add(1);
-        self.apply_decisions();
-        if self.ticks == 1 || self.ticks % 60 == 0 {
-            self.map = AppMap::load();
+        let enabled = security::system_enabled();
+        if enabled != self.enabled {
+            self.enabled = enabled;
+            security::log_line(&format!(
+                "{} daemon enabled={enabled}",
+                security::now()
+            ));
         }
-        if self.ticks == 1 || self.ticks % 3 == 0 {
+        if !enabled {
+            self.suspend_tick();
+            return;
+        }
+        self.apply_decisions();
+        if self
+            .last_map_at
+            .map_or(true, |at| at.elapsed() >= Duration::from_secs(60))
+        {
+            self.map = AppMap::load();
+            self.last_map_at = Some(Instant::now());
+        }
+        if self
+            .last_pipewire_at
+            .map_or(true, |at| at.elapsed() >= Duration::from_secs(1))
+        {
             self.pipewire = security::pipewire_streams();
+            self.last_pipewire_at = Some(Instant::now());
         }
         let now = security::now();
         let obs = security::scan_with(&self.map, &self.pipewire);
@@ -468,6 +542,8 @@ impl Daemon {
             activities: self.activities.values().cloned().collect(),
             prompts: self.prompts.values().cloned().collect(),
         };
+        // Egzekwowanie polityk: sieć, PipeWire i ewentualne SIGSTOP/SIGKILL.
+        self.enforce.reconcile(&self.policy, &snap, &self.pipewire);
         let text = snap.to_text();
         if text != self.last_state {
             if let Some(path) = security::state_path() {
@@ -476,6 +552,24 @@ impl Daemon {
                 }
             }
             self.last_state = text;
+        }
+    }
+
+    /// Stan „wyłączony”: czyści UI, zdejmuje egzekwowanie i zwalnia zamrożone procesy.
+    fn suspend_tick(&mut self) {
+        let had_state = !self.activities.is_empty()
+            || !self.prompts.is_empty()
+            || !self.last_state.is_empty();
+        self.activities.clear();
+        self.prompts.clear();
+        self.last_seen.clear();
+        self.last_status.clear();
+        self.last_state.clear();
+        self.enforce.shutdown();
+        if had_state {
+            if let Some(path) = security::state_path() {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 
@@ -496,6 +590,105 @@ impl Daemon {
             self.prompts.remove(&decision.prompt);
             let _ = self.policy.save();
         }
+    }
+}
+
+/// Pętla zdarzeniowa daemona: `inotify` na katalogu runtime + self-pipe dla
+/// sygnałów. Decyzja z modala budzi tick od razu (bez czekania 1 s).
+struct Waiter {
+    inotify: OwnedFd,
+    wake_rx: OwnedFd,
+    _wake_tx: OwnedFd,
+}
+
+impl Waiter {
+    fn new() -> Option<Self> {
+        let mut fds = [0 as libc::c_int; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+            return None;
+        }
+        // Bezpieczeństwo: `OwnedFd` przejmuje fd, więc nie ma podwójnego zamknięcia.
+        let wake_rx = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let wake_tx = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        WAKE_FD.store(wake_tx.as_raw_fd(), Ordering::Relaxed);
+
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if fd < 0 {
+            WAKE_FD.store(-1, Ordering::Relaxed);
+            return None;
+        }
+        let inotify = unsafe { OwnedFd::from_raw_fd(fd) };
+        if let Some(dir) = security::runtime_dir() {
+            if let Ok(path) = CString::new(dir.to_string_lossy().as_bytes()) {
+                // `save_atomic` zapisuje temp + rename, dlatego obserwujemy katalog.
+                let mask = libc::IN_CLOSE_WRITE
+                    | libc::IN_MOVED_TO
+                    | libc::IN_CREATE
+                    | libc::IN_MOVED_FROM
+                    | libc::IN_DELETE
+                    | libc::IN_MODIFY
+                    | libc::IN_ATTRIB;
+                unsafe {
+                    libc::inotify_add_watch(inotify.as_raw_fd(), path.as_ptr(), mask);
+                }
+            }
+        }
+        Some(Self {
+            inotify,
+            wake_rx,
+            _wake_tx: wake_tx,
+        })
+    }
+
+    /// Czeka na zmianę stanu/decyzji albo sygnał; maksymalnie `timeout`.
+    fn wait(&self, timeout: Duration) {
+        let mut pollfds = [
+            libc::pollfd {
+                fd: self.inotify.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.wake_rx.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
+        let ready = unsafe {
+            libc::poll(
+                pollfds.as_mut_ptr(),
+                pollfds.len() as libc::nfds_t,
+                timeout_ms,
+            )
+        };
+        if ready <= 0 {
+            return;
+        }
+        Self::drain(self.inotify.as_raw_fd(), pollfds[0].revents);
+        Self::drain(self.wake_rx.as_raw_fd(), pollfds[1].revents);
+    }
+
+    fn drain(fd: libc::c_int, revents: libc::c_short) {
+        if revents & libc::POLLIN == 0 {
+            return;
+        }
+        let mut buffer = [0u8; 4096];
+        loop {
+            let n = unsafe {
+                libc::read(fd, buffer.as_mut_ptr() as *mut libc::c_void, buffer.len())
+            };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+}
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        // Handler nie może pisać do zamkniętego deskryptora.
+        WAKE_FD.store(-1, Ordering::Relaxed);
     }
 }
 
@@ -523,11 +716,19 @@ fn run_daemon() -> Result<(), Box<dyn Error>> {
         let _ = std::fs::write(&path, format!("{pid}\n"));
     }
     security::log_line(&format!("{} daemon start pid={pid}", security::now()));
+    let waiter = Waiter::new();
     let mut daemon = Daemon::new();
+    // Po restarcie (także po SIGKILL) żaden proces nie może zostać w SIGSTOP.
+    daemon.enforce.recover_stale();
     while RUNNING.load(Ordering::Relaxed) {
         daemon.tick();
-        std::thread::sleep(Duration::from_secs(1));
+        match &waiter {
+            Some(waiter) => waiter.wait(Duration::from_millis(250)),
+            None => std::thread::sleep(Duration::from_millis(250)),
+        }
     }
+    // Bezwzględne odblokowanie procesów i sprzątnięcie nft/cgroup.
+    daemon.enforce.shutdown();
     security::log_line(&format!("{} daemon stop pid={pid}", security::now()));
     if let Some(path) = security::ready_path() {
         let _ = std::fs::remove_file(path);

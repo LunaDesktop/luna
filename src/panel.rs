@@ -10,8 +10,10 @@ use libluna_core::holidays::{self, Holiday};
 use libluna_core::style::weight;
 use libluna_core::{Color, IconTheme, Point, Rect, Size, Theme, ThemePreference};
 use libluna_i18n::{tr, tr_args};
-use libluna_render::TextEngine;
+use libluna_render::{ImageData, TextEngine};
 use libluna_widgets::{paint_icon, paint_icon_themed, paint_named_icon, Hover, IconName, PaintCtx};
+
+use std::sync::Arc;
 
 use crate::calendar::CalendarEvent;
 use crate::network::WifiNetwork;
@@ -244,12 +246,14 @@ impl PanelState {
                     app_id: "files".to_owned(),
                     active: true,
                     minimized: false,
+                    maximized: false,
                 },
                 Task {
                     title: tr("Terminal"),
                     app_id: "terminal".to_owned(),
                     active: false,
                     minimized: false,
+                    maximized: false,
                 },
             ],
             notifications: 0,
@@ -266,9 +270,9 @@ impl PanelState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LauncherView {
     /// Pionowa lista wierszy.
+    #[default]
     List,
     /// Siatka kafelków.
-    #[default]
     Grid,
     /// Pozioma karuzela kart.
     Carousel,
@@ -3794,8 +3798,20 @@ pub fn task_rects(bar: Rect, theme: &Theme, text: &TextEngine, tasks: &[Task]) -
 pub enum TaskMenuAction {
     /// Pokaż zminimalizowane okno.
     Show,
+    /// Zrzut aktywnego ekranu (menu zrzutów).
+    ScreenshotActive,
+    /// Zrzut wszystkich wykrytych ekranów.
+    ScreenshotAll,
+    /// Zrzut konkretnego wyjścia (indeks w liście wyjść menu).
+    ScreenshotOutput(usize),
+    /// Interaktywne zaznaczenie wycinka.
+    ScreenshotRegion,
     /// Schowaj (zminimalizuj) widoczne okno.
     Minimize,
+    /// Zmaksymalizuj widoczne okno.
+    Maximize,
+    /// Przywróć zmaksymalizowane okno.
+    Restore,
     /// Zamknij program.
     Close,
     MoveTo(usize),
@@ -3813,6 +3829,74 @@ pub fn task_menu_rect(anchor: Rect, bar: Rect, items: usize, _theme: &Theme) -> 
     let max_x = (bar.right() - w - 4.0).max(min_x);
     let x = (anchor.center().x - w / 2.0).clamp(min_x, max_x);
     Rect::from_xywh(x, bar.bottom() + 4.0, w, h)
+}
+
+/// Prostokąt karty podglądu okna pod przyciskiem taskbara.
+///
+/// Rect of the window-preview card anchored to a taskbar button.
+pub fn task_preview_rect_at(
+    anchor: Rect,
+    bar: Rect,
+    position: PanelPosition,
+    width: f64,
+    height: f64,
+) -> Rect {
+    place_popup(bar, position, anchor, width, height, 6.0)
+}
+
+/// Rysuje kartę podglądu okna: miniaturę i tytuł. Zwraca prostokąt karty.
+///
+/// Draws a window-preview card: thumbnail plus title. Returns the card rect.
+pub fn paint_task_preview(
+    ctx: &mut PaintCtx,
+    image: Arc<ImageData>,
+    title: &str,
+    anchor: Rect,
+    bar: Rect,
+    position: PanelPosition,
+) -> Rect {
+    let t = ctx.theme;
+    let max_w = 360.0;
+    let max_h = 240.0;
+    let iw = image.width.max(1) as f64;
+    let ih = image.height.max(1) as f64;
+    let scale = (max_w / iw).min(max_h / ih).min(1.0);
+    let dw = (iw * scale).round().max(1.0);
+    let dh = (ih * scale).round().max(1.0);
+    let pad = 8.0;
+    let title_h = 26.0;
+    let card = task_preview_rect_at(
+        anchor,
+        bar,
+        position,
+        dw + 2.0 * pad,
+        dh + 2.0 * pad + title_h,
+    );
+    ctx.scene
+        .fill_rounded_rect(card, t.radius.medium, t.colors.card_bg);
+    ctx.scene
+        .stroke_rounded_rect(card, t.radius.medium, 1.0, t.colors.border);
+    let image_rect = Rect::from_xywh(card.x() + pad, card.y() + pad, dw, dh);
+    ctx.scene.image(image_rect, image);
+    ctx.scene
+        .stroke_rounded_rect(image_rect, t.radius.small, 1.0, t.colors.border);
+    let body = t.typography.body.size;
+    let label = ellipsize(
+        title,
+        card.width() - 2.0 * pad,
+        body,
+        weight::MEDIUM,
+        ctx.text,
+    );
+    ctx.label_left(
+        image_rect.x(),
+        image_rect.bottom() + (pad + title_h) / 2.0,
+        &label,
+        body,
+        weight::MEDIUM,
+        t.colors.text,
+    );
+    card
 }
 
 /// Indeks pozycji menu pod punktem `p`.
@@ -3864,7 +3948,14 @@ pub fn paint_task_menu(
         }
         let icon = match actions.get(i) {
             Some(TaskMenuAction::Show) => IconName::App,
+            Some(TaskMenuAction::ScreenshotActive) => IconName::Screenshot,
+            Some(TaskMenuAction::ScreenshotAll) | Some(TaskMenuAction::ScreenshotOutput(_)) => {
+                IconName::Monitor
+            }
+            Some(TaskMenuAction::ScreenshotRegion) => IconName::Maximize,
             Some(TaskMenuAction::Minimize) => IconName::Minimize,
+            Some(TaskMenuAction::Maximize) => IconName::Maximize,
+            Some(TaskMenuAction::Restore) => IconName::Minimize,
             Some(TaskMenuAction::Close) => IconName::Close,
             Some(TaskMenuAction::MoveTo(_)) => IconName::Grid,
             None => IconName::App,
@@ -3887,6 +3978,137 @@ pub fn paint_task_menu(
             &label,
             t.typography.body.size,
             weight::NORMAL,
+            t.colors.text,
+        );
+    }
+}
+
+// ── Menu zrzutów ekranu (pozioma pastylka) ──
+
+/// Wysokość pastylki menu zrzutów.
+pub const SCREENSHOT_PILL_H: f64 = 56.0;
+const SCREENSHOT_CHIP_H: f64 = 38.0;
+const SCREENSHOT_CHIP_PAD: f64 = 12.0;
+const SCREENSHOT_CHIP_GAP: f64 = 8.0;
+const SCREENSHOT_PILL_PAD: f64 = 9.0;
+const SCREENSHOT_ICON: f64 = 18.0;
+const SCREENSHOT_ICON_GAP: f64 = 8.0;
+
+fn screenshot_icon(action: Option<&TaskMenuAction>) -> IconName {
+    match action {
+        Some(TaskMenuAction::ScreenshotActive) => IconName::Screenshot,
+        Some(TaskMenuAction::ScreenshotAll) => IconName::Grid,
+        Some(TaskMenuAction::ScreenshotRegion) => IconName::Maximize,
+        Some(TaskMenuAction::ScreenshotOutput(_)) | None => IconName::Monitor,
+        _ => IconName::Screenshot,
+    }
+}
+
+fn screenshot_chip_width(label: &str, theme: &Theme, text: &TextEngine) -> f64 {
+    let size = theme.typography.body.size;
+    let width = text.measure(label, size, weight::MEDIUM).width;
+    (SCREENSHOT_CHIP_PAD * 2.0 + SCREENSHOT_ICON + SCREENSHOT_ICON_GAP + width)
+        .max(SCREENSHOT_CHIP_H)
+}
+
+/// Prostokąt pastylki menu zrzutów wyśrodkowanej przy pasku.
+///
+/// Rect of the screenshot pill centered under the bar.
+pub fn screenshot_pill_rect_at(
+    bar: Rect,
+    position: PanelPosition,
+    labels: &[String],
+    theme: &Theme,
+    text: &TextEngine,
+) -> Rect {
+    let chips: f64 = labels
+        .iter()
+        .map(|label| screenshot_chip_width(label, theme, text))
+        .sum();
+    let gaps = SCREENSHOT_CHIP_GAP * labels.len().saturating_sub(1) as f64;
+    let width = chips + gaps + 2.0 * SCREENSHOT_PILL_PAD;
+    let anchor = Rect::from_xywh(bar.center().x, bar.y(), 1.0, bar.height());
+    place_popup(bar, position, anchor, width, SCREENSHOT_PILL_H, 6.0)
+}
+
+/// Prostokąty chipów wewnątrz pastylki (ta sama geometria w rysowaniu i trafieniach).
+///
+/// Chip rects inside the pill (the same geometry for painting and hit-testing).
+pub fn screenshot_chip_rects(
+    pill: Rect,
+    labels: &[String],
+    theme: &Theme,
+    text: &TextEngine,
+) -> Vec<Rect> {
+    let y = pill.y() + (pill.height() - SCREENSHOT_CHIP_H) / 2.0;
+    let mut x = pill.x() + SCREENSHOT_PILL_PAD;
+    labels
+        .iter()
+        .map(|label| {
+            let width = screenshot_chip_width(label, theme, text);
+            let rect = Rect::from_xywh(x, y, width, SCREENSHOT_CHIP_H);
+            x += width + SCREENSHOT_CHIP_GAP;
+            rect
+        })
+        .collect()
+}
+
+/// Indeks chipa pastylki pod punktem `p`.
+///
+/// Index of the pill chip under `p`.
+pub fn screenshot_chip_at(
+    pill: Rect,
+    labels: &[String],
+    theme: &Theme,
+    text: &TextEngine,
+    p: Point,
+) -> Option<usize> {
+    screenshot_chip_rects(pill, labels, theme, text)
+        .iter()
+        .position(|rect| rect.contains(p))
+}
+
+/// Rysuje poziomą pastylkę zrzutów: ikona + czytelna etykieta na chip.
+///
+/// Draws the horizontal screenshot pill: icon plus a readable chip label.
+pub fn paint_screenshot_menu(
+    ctx: &mut PaintCtx,
+    pill: Rect,
+    labels: &[String],
+    actions: &[TaskMenuAction],
+    hovered: Option<usize>,
+) {
+    let t = ctx.theme;
+    ctx.scene
+        .fill_rounded_rect(pill, t.radius.medium, t.colors.card_bg);
+    ctx.scene
+        .stroke_rounded_rect(pill, t.radius.medium, 1.0, t.colors.border);
+    let chips = screenshot_chip_rects(pill, labels, t, ctx.text);
+    let size = t.typography.body.size;
+    for (i, (chip, label)) in chips.iter().zip(labels).enumerate() {
+        if hovered == Some(i) {
+            ctx.scene
+                .fill_rounded_rect(*chip, t.radius.small, libluna_widgets::hover_fill(t));
+        }
+        let icon_rect = Rect::from_xywh(
+            chip.x() + SCREENSHOT_CHIP_PAD,
+            chip.center().y - SCREENSHOT_ICON / 2.0,
+            SCREENSHOT_ICON,
+            SCREENSHOT_ICON,
+        );
+        panel_icon(
+            ctx,
+            screenshot_icon(actions.get(i)),
+            icon_rect,
+            t.colors.text,
+        );
+        let text_x = icon_rect.right() + SCREENSHOT_ICON_GAP;
+        ctx.label_left(
+            text_x,
+            chip.center().y,
+            label,
+            size,
+            weight::MEDIUM,
             t.colors.text,
         );
     }
@@ -4099,6 +4321,7 @@ mod taskbar_tests {
                 app_id: "app".into(),
                 active: false,
                 minimized: false,
+                maximized: false,
             })
             .collect();
         let (rects, icon_only) = task_layout(bar, &theme, &text, &tasks);
@@ -4137,6 +4360,7 @@ mod taskbar_tests {
                 app_id: "thunar".into(),
                 active: false,
                 minimized: false,
+                maximized: false,
             }),
             IconName::Files
         );
@@ -4146,6 +4370,7 @@ mod taskbar_tests {
                 app_id: "xfce4-terminal".into(),
                 active: false,
                 minimized: false,
+                maximized: false,
             }),
             IconName::Terminal
         );
@@ -4155,8 +4380,42 @@ mod taskbar_tests {
                 app_id: "nieznana".into(),
                 active: false,
                 minimized: false,
+                maximized: false,
             }),
             IconName::App
+        );
+    }
+
+    #[test]
+    fn screenshot_pill_chips_do_not_overlap() {
+        let theme = Theme::light();
+        let text = TextEngine::system();
+        let bar = Rect::from_xywh(0.0, 0.0, 1280.0, THICKNESS);
+        let labels = vec![
+            "Active screen".to_owned(),
+            "DP-1 (1920x1080)".to_owned(),
+            "HDMI-A-1 (1600x900)".to_owned(),
+            "All screens".to_owned(),
+            "Region".to_owned(),
+        ];
+        let pill = screenshot_pill_rect_at(bar, PanelPosition::Top, &labels, &theme, &text);
+        let chips = screenshot_chip_rects(pill, &labels, &theme, &text);
+        assert_eq!(chips.len(), labels.len());
+        for pair in chips.windows(2) {
+            assert!(pair[1].x() >= pair[0].right(), "chips must not overlap");
+        }
+        for chip in &chips {
+            assert!(chip.x() >= pill.x() && chip.right() <= pill.right());
+            assert!(chip.y() >= pill.y() && chip.bottom() <= pill.bottom());
+        }
+        assert!(pill.y() >= bar.bottom(), "pill sits below a top panel");
+        assert_eq!(
+            screenshot_chip_at(pill, &labels, &theme, &text, chips[2].center()),
+            Some(2)
+        );
+        assert_eq!(
+            screenshot_chip_at(pill, &labels, &theme, &text, Point::new(0.0, 0.0)),
+            None
         );
     }
 
@@ -4171,12 +4430,14 @@ mod taskbar_tests {
                 app_id: "files".into(),
                 active: true,
                 minimized: false,
+                maximized: false,
             },
             Task {
                 title: "Terminal".into(),
                 app_id: "term".into(),
                 active: false,
                 minimized: false,
+                maximized: false,
             },
         ];
         let rects = task_rects(bar, &theme, &text, &tasks);

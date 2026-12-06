@@ -24,6 +24,7 @@ use libluna_core::{
 };
 use libluna_i18n::date_format::DateFormat;
 use libluna_platform::{run, AppConfig, Frame, InputRegion, LayerConfig};
+use libluna_render::SoftwareRenderer;
 use libluna_widgets::{Hover, IconName, PaintCtx};
 use luna::calendar;
 use luna::clock_widget;
@@ -175,6 +176,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let tray_slot: TraySlot = std::sync::Arc::new(std::sync::Mutex::new(None));
     let tray_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut tray_started = false;
+    let mut tray_retry = Instant::now();
 
     let mut brightness_state: Option<u8> = None;
     let mut battery_state: Option<luna::system::BatteryStatus> = None;
@@ -235,7 +237,96 @@ fn main() -> Result<(), Box<dyn Error>> {
     let restart_flag = restart.clone();
     let mut panel_checked = Instant::now();
 
+    // `Super+D` w Selene trafia tutaj przez gniazdo: wątek nasłuchu ustawia
+    // flagę i budzi pętlę rysowania, a klatka przełącza launcher tym samym
+    // kodem co klik w burger.
+    //
+    // `Super+D` in Selene arrives here over a socket: the listener thread sets
+    // the flag and wakes the drawing loop, and the frame toggles the launcher
+    // with the same code path as a burger click.
+    let launcher_toggle = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let launcher_listener_flag = launcher_toggle.clone();
+    let mut launcher_listener_started = false;
+    let mut launcher_was_open = false;
+    // Zrzuty zapisane przez Selene czekają tutaj na toast (gniazdo → wątek UI).
+    //
+    // Screenshots saved by Selene wait here for a toast (socket → UI thread).
+    let screenshot_queue: ScreenshotQueue = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let screenshot_listener_queue = screenshot_queue.clone();
+    // Skrót zrzutu w Selene prosi powłokę o otwarcie menu (pastylka pod panelem).
+    //
+    // The screenshot shortcut in Selene asks the shell to open the menu (a pill below the panel).
+    let screenshot_menu_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let screenshot_menu_listener = screenshot_menu_requested.clone();
+    // Podglądy okien gotowe do zdekodowania (gniazdo → wątek UI).
+    //
+    // Window previews ready to be decoded (socket → UI thread).
+    let preview_queue: PreviewQueue = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let preview_listener_queue = preview_queue.clone();
+    // Tokeny i obraz bieżącego podglądu; token odrzuca spóźnione odpowiedzi.
+    //
+    // Tokens and image of the current preview; the token drops late replies.
+    let mut preview_nonce: u64 = 0;
+    let mut preview_image: Option<(u64, std::sync::Arc<libluna_render::ImageData>)> = None;
+    let mut last_preview_key: Option<(usize, String)> = None;
+    // Zrzut czeka na zamknięcie menu i prezentację klatki bez niego.
+    //
+    // The screenshot waits for the menu to close and a menu-less frame to be
+    // presented; `(command, ready_at)`.
+    let mut pending_screenshot: Option<(String, Instant)> = None;
+
     let result = run(cfg, move |frame: &mut Frame| {
+        // A screenshot command is sent only after the menu is gone and the
+        // compositor has had time to show the menu-less frame.
+        //
+        // Polecenie zrzutu wysyłamy dopiero po zniknięciu menu i po tym, jak
+        // kompozytor zdąży pokazać klatkę bez menu.
+        if let Some((_, ready_at)) = &pending_screenshot {
+            if Instant::now() >= *ready_at {
+                let command = pending_screenshot
+                    .take()
+                    .map(|(command, _)| command)
+                    .unwrap_or_default();
+                control_send(&command);
+            } else {
+                let wait = ready_at.saturating_duration_since(Instant::now());
+                frame.request_frame_after(wait.max(std::time::Duration::from_millis(8)));
+            }
+        }
+        if !launcher_listener_started {
+            launcher_listener_started = true;
+            spawn_launcher_listener(
+                launcher_listener_flag.clone(),
+                frame.waker(),
+                screenshot_listener_queue.clone(),
+                screenshot_menu_listener.clone(),
+                preview_listener_queue.clone(),
+            );
+        }
+        if launcher_toggle.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            if animating_popup == ActivePopup::Launcher {
+                target_progress = 0.0;
+            } else {
+                animating_popup = ActivePopup::Launcher;
+                caret_epoch = Instant::now();
+                target_progress = 1.0;
+            }
+            frame.request_frame();
+        }
+        // Tell Selene when the launcher opens/closes so it can hand keyboard
+        // focus to the shell while it is visible and give it back afterwards.
+        //
+        // Informujemy Selene o otwarciu/zamknięciu launchera, żeby oddał focus
+        // klawiatury powłoce na czas jego widoczności i przywrócił go potem.
+        let launcher_open = animating_popup == ActivePopup::Launcher && target_progress > 0.0;
+        if launcher_open != launcher_was_open {
+            control_send(if launcher_open {
+                "launcher-opened"
+            } else {
+                "launcher-closed"
+            });
+            launcher_was_open = launcher_open;
+        }
         if toplevels.is_none() {
             toplevels = luna::toplevels::Toplevels::spawn(Some(frame.waker()));
         }
@@ -358,6 +449,37 @@ fn main() -> Result<(), Box<dyn Error>> {
                 ready.store(true, std::sync::atomic::Ordering::Relaxed);
             });
         }
+        // The watcher name can disappear when the session bus restarts or a
+        // stale process releases it. Rebuild the watcher instead of leaving the
+        // tray permanently empty.
+        //
+        // Nazwa watchera może zniknąć po restarcie magistrali albo zwolnieniu
+        // przez stary proces. Odbudowujemy watcher zamiast pustego traya.
+        if tray_ready.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() >= tray_retry {
+            // Check health at most once per five seconds; a D-Bus round trip per
+            // frame would be far too expensive.
+            //
+            // Sprawdzamy zdrowie najwyżej raz na pięć sekund; zapytanie D-Bus
+            // w każdej klatce byłoby zbyt kosztowne.
+            tray_retry = Instant::now() + std::time::Duration::from_secs(5);
+            let missing = tray_slot
+                .lock()
+                .map(|slot| slot.as_ref().map(|bus| !bus.is_healthy()).unwrap_or(true))
+                .unwrap_or(true);
+            if missing {
+                tray_ready.store(false, std::sync::atomic::Ordering::Relaxed);
+                let slot = std::sync::Arc::clone(&tray_slot);
+                let ready = std::sync::Arc::clone(&tray_ready);
+                let waker = frame.waker();
+                std::thread::spawn(move || {
+                    let bus = luna::tray::TrayBus::spawn(waker);
+                    if let Ok(mut g) = slot.lock() {
+                        *g = bus;
+                    }
+                    ready.store(true, std::sync::atomic::Ordering::Relaxed);
+                });
+            }
+        }
         if tray_ready.load(std::sync::atomic::Ordering::Relaxed) {
             with_tray(&tray_slot, |b| state.tray = b.items());
         }
@@ -400,6 +522,63 @@ fn main() -> Result<(), Box<dyn Error>> {
             });
         }
 
+        // Zrzuty ekranu zapisane przez Selene: pokazujemy toast z nazwą pliku.
+        // Nie zależymy od zewnętrznego `notify-send`, którego często nie ma.
+        //
+        // Screenshots saved by Selene: show a toast with the file name. We do not
+        // rely on the external `notify-send`, which is often missing.
+        if let Ok(mut pending) = screenshot_queue.lock() {
+            for path in pending.drain(..) {
+                let name = std::path::Path::new(&path)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or(path);
+                let mut notification = Notification::new(
+                    libluna_i18n::tr("Screenshot"),
+                    libluna_i18n::tr("Screenshot saved"),
+                    name,
+                )
+                .with_icon(IconName::Image);
+                notification.timeout = 4.0;
+                if dnd {
+                    // „Nie przeszkadzać”: wpis trafia tylko do centrum powiadomień.
+                    //
+                    // Do Not Disturb: the entry only goes to the notification center.
+                    notification.closed = true;
+                    notes.record(notification);
+                } else {
+                    notes.push(notification);
+                }
+                unseen += 1;
+            }
+        }
+
+        // Podglądy okien: dekodujemy tylko odpowiedź dla bieżącego żądania.
+        //
+        // Window previews: decode only the reply for the current request.
+        if let Ok(mut pending) = preview_queue.lock() {
+            // The preview file is reused, so only the newest reply that matches
+            // the current token is read; older queued replies point at the same
+            // file and must not delete it before the read.
+            //
+            // Plik podglądu jest wielokrotnie używany, więc czytamy tylko
+            // najnowszą odpowiedź pasującą do bieżącego tokenu; starsze wpisy
+            // wskazują ten sam plik i nie mogą go usunąć przed odczytem.
+            let chosen = pending
+                .iter()
+                .rposition(|(nonce, _)| *nonce == preview_nonce)
+                .map(|index| pending.remove(index));
+            pending.clear();
+            if let Some((nonce, path)) = chosen {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    if let Some(image) = libluna_render::wallpaper::decode_png(&bytes) {
+                        preview_image = Some((nonce, std::sync::Arc::new(image)));
+                    }
+                }
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+
         let size = frame.size;
         let theme = &frame.theme;
         let text = frame.text;
@@ -410,6 +589,57 @@ fn main() -> Result<(), Box<dyn Error>> {
         };
         // Obszar bez paska: launcher, OSD, powiadomienia i widget zegara.
         let content = panel::content_rect(size, THICKNESS, panel_position);
+
+        // Menu zrzutów: pastylka pod górnym panelem, otwierana skrótem z Selene.
+        //
+        // Screenshot menu: a pill below the top panel, opened by Selene's shortcut.
+        if screenshot_menu_requested.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            // The same shortcut closes an already-open screenshot menu.
+            //
+            // Ten sam skrót zamyka już otwarte menu zrzutów.
+            let already_open = task_menu.as_ref().is_some_and(|m| m.task == usize::MAX)
+                && animating_popup == ActivePopup::TaskMenu
+                && target_progress > 0.0;
+            if already_open {
+                task_menu = None;
+                task_menu_hover = None;
+                target_progress = 0.0;
+            } else {
+                let outputs = selene_outputs();
+                let mut labels = vec![libluna_i18n::tr("Active screen")];
+                let mut actions = vec![panel::TaskMenuAction::ScreenshotActive];
+                for (index, (name, geometry)) in outputs.iter().enumerate() {
+                    // `geometry` is "x,y WxH"; show the resolution next to the name.
+                    //
+                    // `geometry` to "x,y WxH"; pokazujemy rozdzielczość obok nazwy.
+                    let resolution = geometry.split(' ').nth(1).unwrap_or("");
+                    let label = if resolution.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{name} ({resolution})")
+                    };
+                    labels.push(label);
+                    actions.push(panel::TaskMenuAction::ScreenshotOutput(index));
+                }
+                labels.push(libluna_i18n::tr("All screens"));
+                actions.push(panel::TaskMenuAction::ScreenshotAll);
+                labels.push(libluna_i18n::tr("Region"));
+                actions.push(panel::TaskMenuAction::ScreenshotRegion);
+                let rect =
+                    panel::screenshot_pill_rect_at(bar, panel_position, &labels, theme, text);
+                task_menu = Some(TaskMenuState {
+                    task: usize::MAX,
+                    title: String::new(),
+                    rect,
+                    labels,
+                    actions,
+                    outputs: outputs.into_iter().map(|(name, _)| name).collect(),
+                });
+                task_menu_hover = None;
+                animating_popup = ActivePopup::TaskMenu;
+                target_progress = 1.0;
+            }
+        }
 
         // Język mógł zmienić się w Ustawieniach — odbuduj etykiety, które są cachowane.
         let language = libluna_i18n::locale().language().to_owned();
@@ -757,6 +987,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                             launcher.selected = Some(0);
                             launcher.hover = None;
                         }
+                        0xff1b => {
+                            // Escape zamyka launcher — tak samo jak klik poza kartą.
+                            // Escape closes the launcher, just like clicking outside.
+                            target_progress = 0.0;
+                        }
                         0xff52 | 0xff54 => {
                             let dy = if ke.keysym == 0xff52 { -1 } else { 1 };
                             let count = launcher.visible_apps(&apps).len();
@@ -979,8 +1214,17 @@ fn main() -> Result<(), Box<dyn Error>> {
                     if animating_popup == ActivePopup::TaskMenu && target_progress > 0.0 =>
                 {
                     if let Some(menu) = &task_menu {
-                        task_menu_hover =
-                            panel::task_menu_item_at(menu.rect, menu.labels.len(), *position);
+                        task_menu_hover = if menu.task == usize::MAX {
+                            panel::screenshot_chip_at(
+                                menu.rect,
+                                &menu.labels,
+                                theme,
+                                text,
+                                *position,
+                            )
+                        } else {
+                            panel::task_menu_item_at(menu.rect, menu.labels.len(), *position)
+                        };
                     }
                 }
 
@@ -1151,7 +1395,16 @@ fn main() -> Result<(), Box<dyn Error>> {
                                 } else {
                                     panel::TaskMenuAction::Minimize
                                 };
-                                let mut actions = vec![first, panel::TaskMenuAction::Close];
+                                let mut actions = vec![first];
+                                // Maksymalizacja/przywrócenie ma sens tylko dla widocznego okna.
+                                if !task.minimized {
+                                    actions.push(if task.maximized {
+                                        panel::TaskMenuAction::Restore
+                                    } else {
+                                        panel::TaskMenuAction::Maximize
+                                    });
+                                }
+                                actions.push(panel::TaskMenuAction::Close);
                                 // Pozycje „przenieś” tylko gdy kompozytor zgłasza przestrzenie.
                                 for ws in 0..state.workspaces {
                                     actions.push(panel::TaskMenuAction::MoveTo(ws));
@@ -1161,11 +1414,21 @@ fn main() -> Result<(), Box<dyn Error>> {
                                     .map(|a| match a {
                                         panel::TaskMenuAction::Show => libluna_i18n::tr("Show"),
                                         panel::TaskMenuAction::Minimize => libluna_i18n::tr("Hide"),
+                                        panel::TaskMenuAction::Maximize => {
+                                            libluna_i18n::tr("Maximize")
+                                        }
+                                        panel::TaskMenuAction::Restore => {
+                                            libluna_i18n::tr("Restore")
+                                        }
                                         panel::TaskMenuAction::Close => libluna_i18n::tr("Close"),
                                         panel::TaskMenuAction::MoveTo(ws) => libluna_i18n::tr_args(
                                             "Move to workspace {n}",
                                             &[("n", &(ws + 1).to_string())],
                                         ),
+                                        panel::TaskMenuAction::ScreenshotActive
+                                        | panel::TaskMenuAction::ScreenshotAll
+                                        | panel::TaskMenuAction::ScreenshotOutput(_)
+                                        | panel::TaskMenuAction::ScreenshotRegion => String::new(),
                                     })
                                     .collect();
                                 if stats {
@@ -1202,6 +1465,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                                     rect,
                                     labels,
                                     actions,
+                                    outputs: Vec::new(),
                                 });
                                 task_menu_hover = None;
                                 animating_popup = ActivePopup::TaskMenu;
@@ -1284,9 +1548,18 @@ fn main() -> Result<(), Box<dyn Error>> {
                         match animating_popup {
                             ActivePopup::TaskMenu => {
                                 if let Some(menu) = task_menu.take() {
-                                    if let Some(k) =
+                                    let hit = if menu.task == usize::MAX {
+                                        panel::screenshot_chip_at(
+                                            menu.rect,
+                                            &menu.labels,
+                                            theme,
+                                            text,
+                                            pos,
+                                        )
+                                    } else {
                                         panel::task_menu_item_at(menu.rect, menu.labels.len(), pos)
-                                    {
+                                    };
+                                    if let Some(k) = hit {
                                         match menu.actions.get(k) {
                                             Some(panel::TaskMenuAction::Show) => {
                                                 if let Some(tl) = &toplevels {
@@ -1296,6 +1569,16 @@ fn main() -> Result<(), Box<dyn Error>> {
                                             Some(panel::TaskMenuAction::Minimize) => {
                                                 if let Some(tl) = &toplevels {
                                                     tl.minimize(menu.task);
+                                                }
+                                            }
+                                            Some(panel::TaskMenuAction::Maximize) => {
+                                                if let Some(tl) = &toplevels {
+                                                    tl.set_maximized(menu.task, true);
+                                                }
+                                            }
+                                            Some(panel::TaskMenuAction::Restore) => {
+                                                if let Some(tl) = &toplevels {
+                                                    tl.set_maximized(menu.task, false);
                                                 }
                                             }
                                             Some(panel::TaskMenuAction::Close) => {
@@ -1309,6 +1592,38 @@ fn main() -> Result<(), Box<dyn Error>> {
                                                     ws,
                                                     one_line(&menu.title)
                                                 ));
+                                            }
+                                            Some(panel::TaskMenuAction::ScreenshotActive) => {
+                                                pending_screenshot = Some((
+                                                    "screenshot".to_owned(),
+                                                    Instant::now()
+                                                        + std::time::Duration::from_millis(120),
+                                                ));
+                                            }
+                                            Some(panel::TaskMenuAction::ScreenshotAll) => {
+                                                pending_screenshot = Some((
+                                                    "screenshot all".to_owned(),
+                                                    Instant::now()
+                                                        + std::time::Duration::from_millis(120),
+                                                ));
+                                            }
+                                            Some(panel::TaskMenuAction::ScreenshotRegion) => {
+                                                pending_screenshot = Some((
+                                                    "screenshot region".to_owned(),
+                                                    Instant::now()
+                                                        + std::time::Duration::from_millis(120),
+                                                ));
+                                            }
+                                            Some(panel::TaskMenuAction::ScreenshotOutput(
+                                                index,
+                                            )) => {
+                                                if let Some(name) = menu.outputs.get(*index) {
+                                                    pending_screenshot = Some((
+                                                        format!("screenshot output {name}"),
+                                                        Instant::now()
+                                                            + std::time::Duration::from_millis(120),
+                                                    ));
+                                                }
                                             }
                                             None => {}
                                         }
@@ -2122,6 +2437,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
 
+        // Zaplanuj klatkę, w której wyślemy odłożone polecenie zrzutu (po tym,
+        // jak menu zniknie z ekranu). Termin ustawiamy później, gdy `ctx`/`theme`
+        // przestaną pożyczać `frame`.
+        //
+        // Schedule the frame that sends the deferred screenshot command (after
+        // the menu has left the screen). The deadline is set later, once `ctx`
+        // and `theme` stop borrowing `frame`.
+
         // Launcher zapomina frazę po zamknięciu — każde otwarcie pokazuje pełną listę.
         let launcher_closed = animating_popup != ActivePopup::Launcher || target_progress <= 0.0;
         if launcher_closed {
@@ -2229,9 +2552,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         // klatkę, gdy nic się nie zmieniło (np. sam ruch kursora nad tym samym kafelkiem).
         let mut th: u64 = state.tasks.len() as u64;
         for t in &state.tasks {
-            th = th
-                .wrapping_mul(1_099_511_628_211)
-                .wrapping_add(u64::from(t.active) ^ t.title.len() as u64);
+            th = th.wrapping_mul(1_099_511_628_211).wrapping_add(
+                u64::from(t.active)
+                    ^ (u64::from(t.minimized) << 1)
+                    ^ (u64::from(t.maximized) << 2)
+                    ^ t.title.len() as u64,
+            );
         }
         for tg in &state.toggles {
             let mut lh: u64 = 0;
@@ -2341,6 +2667,48 @@ fn main() -> Result<(), Box<dyn Error>> {
             tray_context_hover,
         );
 
+        // Podgląd okna pod przyciskiem aplikacji: żądanie wysyłamy raz na zmianę
+        // celu, a obraz pokazujemy tylko, gdy wrócił z tym samym tokenem.
+        //
+        // Window preview under an app button: request once per target change and
+        // show the image only when it comes back with the same token.
+        let hovered_task =
+            hp.and_then(|p| panel::task_at_at(bar, panel_position, theme, text, &state, p));
+        let hovered_title = if popup_open {
+            None
+        } else {
+            hovered_task
+                .and_then(|index| state.tasks.get(index))
+                .map(|task| wire_line(task.title.trim()))
+                .filter(|title| !title.is_empty())
+        };
+        let preview_key = hovered_task.zip(hovered_title);
+        if preview_key != last_preview_key {
+            last_preview_key = preview_key;
+            preview_nonce = preview_nonce.wrapping_add(1);
+            preview_image = None;
+            if let Some((index, title)) = &last_preview_key {
+                if let Some(task) = state.tasks.get(*index) {
+                    let app_id = wire_line(&task.app_id);
+                    control_send(&format!(
+                        "preview\t{}\t{}\t{}",
+                        preview_nonce, app_id, title
+                    ));
+                }
+            }
+        }
+        let preview_sig = (
+            preview_nonce,
+            preview_image
+                .as_ref()
+                .map(|(nonce, _)| *nonce)
+                .unwrap_or(u64::MAX),
+            last_preview_key
+                .as_ref()
+                .map(|(index, _)| index + 1)
+                .unwrap_or(0),
+        );
+
         let sig = (
             animating_popup as usize,
             (anim_progress * 1000.0) as u32,
@@ -2358,9 +2726,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                 hover_targets,
                 clock_widget_hover,
             ),
+            preview_sig,
         );
         let menu_sig = (
-            task_menu.as_ref().map(|m| m.task + 1).unwrap_or(0),
+            task_menu
+                .as_ref()
+                .map(|m| m.task.wrapping_add(1))
+                .unwrap_or(0),
             task_menu_hover.map(|i| i + 1).unwrap_or(0),
             notify_hover.map(|i| i + 1).unwrap_or(0),
             app_menu.as_ref().map(|m| m.app + 1).unwrap_or(0),
@@ -2478,6 +2850,40 @@ fn main() -> Result<(), Box<dyn Error>> {
             panel::paint_panel_vertical(&state, &hover, &mut ctx, bar, panel_look);
         } else {
             panel::paint_panel_styled(&state, &hover, &mut ctx, bar, panel_look);
+        }
+
+        // Podgląd okna przy najechaniu na przycisk aplikacji (statyczny obraz
+        // wyrenderowany przez kompozytor). Rysujemy tylko, gdy obraz odpowiada
+        // bieżącemu żądaniu i żaden popup nie jest otwarty.
+        //
+        // Window preview on taskbar hover (a static image rendered by the
+        // compositor). Draw only when the image matches the current request and
+        // no popup is open.
+        if let (Some((index, title)), Some((nonce, image))) =
+            (last_preview_key.as_ref(), &preview_image)
+        {
+            if *nonce == preview_nonce && !popup_open {
+                if let Some(task) = state.tasks.get(*index) {
+                    // The task list may have changed since the request: only draw
+                    // when the window at this index is still the same one.
+                    //
+                    // Lista zadań mogła się zmienić od żądania: rysujemy tylko,
+                    // gdy pod tym indeksem nadal jest to samo okno.
+                    if wire_line(task.title.trim()) == *title {
+                        let rects = panel::task_rects_at(bar, panel_position, theme, text, &state);
+                        if let Some(anchor) = rects.get(*index).copied() {
+                            panel::paint_task_preview(
+                                &mut ctx,
+                                image.clone(),
+                                title,
+                                anchor,
+                                bar,
+                                panel_position,
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         // Rysowanie wysuniętego popupu/launchera z płynnym ruchem (slide)
@@ -2667,20 +3073,30 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
                 ActivePopup::TaskMenu => {
                     if let Some(menu) = &task_menu {
-                        let slide = (1.0 - anim_progress) * -8.0;
-                        let cur = Rect::from_xywh(
-                            menu.rect.x(),
-                            menu.rect.y() + slide,
-                            menu.rect.width(),
-                            menu.rect.height(),
-                        );
-                        panel::paint_task_menu(
-                            &mut ctx,
-                            cur,
-                            &menu.labels,
-                            &menu.actions,
-                            task_menu_hover,
-                        );
+                        if menu.task == usize::MAX {
+                            panel::paint_screenshot_menu(
+                                &mut ctx,
+                                menu.rect,
+                                &menu.labels,
+                                &menu.actions,
+                                task_menu_hover,
+                            );
+                        } else {
+                            let slide = (1.0 - anim_progress) * -8.0;
+                            let cur = Rect::from_xywh(
+                                menu.rect.x(),
+                                menu.rect.y() + slide,
+                                menu.rect.width(),
+                                menu.rect.height(),
+                            );
+                            panel::paint_task_menu(
+                                &mut ctx,
+                                cur,
+                                &menu.labels,
+                                &menu.actions,
+                                task_menu_hover,
+                            );
+                        }
                     }
                 }
                 ActivePopup::Tray => {
@@ -2799,8 +3215,55 @@ fn main() -> Result<(), Box<dyn Error>> {
 
         // Schowek aktualizujemy dopiero tutaj: wcześniej `theme`/`ctx` pożyczają
         // `frame`, a `copy_to_clipboard` potrzebuje wyłącznego dostępu.
+        drop(ctx);
         if let Some(text) = clipboard_pending.take() {
             frame.copy_to_clipboard(text);
+        }
+
+        // Odświeżanie na sam ruch kursora ustawiamy jeszcze raz na końcu klatki:
+        // menu otwarte w tej klatce (np. pastylka zrzutów) musi od razu reagować
+        // na najechanie chipów. Pasek wymaga też żywego hoveru, a widoczny podgląd
+        // okna musi zniknąć, gdy tylko kursor zjedzie z przycisku.
+        //
+        // Refresh-on-motion is set again at the end of the frame: a menu opened
+        // in this frame (e.g. the screenshot pill) must react to chip hover
+        // immediately. The bar also needs live hover feedback, and a visible
+        // task preview must disappear as soon as the pointer leaves its button.
+        let over_bar = hover.position().is_some_and(|p| bar.contains(p));
+        frame.set_motion_redraw(
+            (animating_popup != ActivePopup::None && target_progress > 0.0)
+                || security_modal
+                || security_details
+                || over_bar
+                || last_preview_key.is_some(),
+        );
+
+        // Odłożony zrzut: ustawiamy termin klatki, w której wyślemy polecenie.
+        //
+        // Deferred screenshot: schedule the frame that sends the command.
+        if let Some((_, ready_at)) = &pending_screenshot {
+            let wait = ready_at.saturating_duration_since(Instant::now());
+            frame.request_frame_after(wait.max(std::time::Duration::from_millis(8)));
+        }
+
+        // Diagnostyka: plik `$XDG_RUNTIME_DIR/luna-shell-panel-dump` zapisuje
+        // bieżącą scenę paska do PNG (ten sam układ, który trafia na ekran).
+        //
+        // Diagnostic: the trigger file saves the current panel scene as a PNG
+        // (the same layout that is presented on screen).
+        if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR") {
+            let trigger = std::path::Path::new(&rt).join("luna-shell-panel-dump");
+            if trigger.exists() {
+                let _ = std::fs::remove_file(&trigger);
+                let width = (size.width * frame.scale).round().max(1.0) as u32;
+                let height = (size.height * frame.scale).round().max(1.0) as u32;
+                let mut renderer = SoftwareRenderer::new(width, height);
+                renderer.draw(&*frame.scene, frame.scale, frame.theme.colors.window_bg);
+                if let Some(png) = renderer.encode_png() {
+                    let _ =
+                        std::fs::write(std::path::Path::new(&rt).join("luna-shell-panel.png"), png);
+                }
+            }
         }
 
         // Sygnatura była policzona przed rysowaniem (`sig`, `changed`, `animating`,
@@ -2876,6 +3339,14 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 /// Uchwyt do usługi powiadomień, wypełniany raz w wątku tła (patrz `main`).
 type BusSlot = std::sync::Arc<std::sync::Mutex<Option<NotificationsBus>>>;
+/// Ścieżki zrzutów zapisanych przez Selene, czekające na toast.
+///
+/// Paths of screenshots written by Selene, waiting for a toast.
+type ScreenshotQueue = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+/// Gotowe podglądy okien: `(nonce, ścieżka PNG)`.
+///
+/// Finished window previews, waiting to be decoded: `(nonce, PNG path)`.
+type PreviewQueue = std::sync::Arc<std::sync::Mutex<Vec<(u64, String)>>>;
 type TraySlot = std::sync::Arc<std::sync::Mutex<Option<luna::tray::TrayBus>>>;
 
 /// Menu kontekstowe przycisku okna w taskbarze.
@@ -2885,6 +3356,10 @@ struct TaskMenuState {
     rect: Rect,
     labels: Vec<String>,
     actions: Vec<panel::TaskMenuAction>,
+    /// Output names for the screenshot menu (`ScreenshotOutput(index)`).
+    ///
+    /// Nazwy wyjść dla menu zrzutów (`ScreenshotOutput(index)`).
+    outputs: Vec<String>,
 }
 
 /// Otwarte menu kontekstowe ikony tray’a.
@@ -3070,6 +3545,44 @@ fn one_line(s: &str) -> String {
     s.replace(['\n', '\r'], " ")
 }
 
+/// Sprowadza znaki sterujące do spacji dla poleceń rozdzielanych tabulatorami.
+///
+/// Collapses control characters for tab-separated shell commands.
+fn wire_line(s: &str) -> String {
+    s.replace(['\t', '\n', '\r'], " ")
+}
+
+/// Lists Selene's outputs (`name`, `WxH @ x,y scale`) over its IPC socket.
+///
+/// Pobiera listę wyjść Selene (nazwa, `WxH @ x,y scale`) przez gniazdo IPC.
+fn selene_outputs() -> Vec<(String, String)> {
+    use std::io::{Read, Write};
+    let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") else {
+        return Vec::new();
+    };
+    let path = std::path::Path::new(&runtime).join("selene.sock");
+    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(path) else {
+        return Vec::new();
+    };
+    let _ = stream.write_all(b"outputs\n");
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(250)));
+    let mut buffer = String::new();
+    let _ = stream.read_to_string(&mut buffer);
+    buffer
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split('\t');
+            let name = parts.next()?.trim();
+            let geometry = parts.next().unwrap_or("").trim();
+            if name.is_empty() {
+                None
+            } else {
+                Some((name.to_owned(), geometry.to_owned()))
+            }
+        })
+        .collect()
+}
+
 /// Wysyła polecenie do Selene (`$XDG_RUNTIME_DIR/luna-control`).
 fn control_send(line: &str) {
     use std::io::Write;
@@ -3080,6 +3593,136 @@ fn control_send(line: &str) {
     if let Ok(mut s) = std::os::unix::net::UnixStream::connect(path) {
         let _ = writeln!(s, "{line}");
     }
+}
+
+/// Polecenie odebrane na `luna-shell.sock` od kompozytora.
+///
+/// A command received on `luna-shell.sock` from the compositor.
+#[derive(Debug, PartialEq, Eq)]
+enum ShellCommand {
+    LauncherToggle,
+    ScreenshotMenu,
+    Screenshot(String),
+    /// A finished window preview for request `nonce`.
+    ///
+    /// Gotowy podgląd okna dla żądania `nonce`.
+    Preview {
+        nonce: u64,
+        path: String,
+    },
+    Unknown,
+}
+
+fn parse_shell_command(line: &str) -> ShellCommand {
+    let line = line.trim_end_matches(['\n', '\r']);
+    if line == "launcher-toggle" {
+        ShellCommand::LauncherToggle
+    } else if line == "screenshot-menu" {
+        ShellCommand::ScreenshotMenu
+    } else if let Some(path) = line.strip_prefix("screenshot\t") {
+        if path.is_empty() {
+            ShellCommand::Unknown
+        } else {
+            ShellCommand::Screenshot(path.to_owned())
+        }
+    } else if let Some(rest) = line.strip_prefix("preview\t") {
+        let (nonce, path) = rest.split_once('\t').unwrap_or((rest, ""));
+        match nonce.trim().parse::<u64>() {
+            Ok(nonce) if !path.is_empty() => ShellCommand::Preview {
+                nonce,
+                path: path.to_owned(),
+            },
+            _ => ShellCommand::Unknown,
+        }
+    } else {
+        ShellCommand::Unknown
+    }
+}
+
+/// Nasłuchuje poleceń z kompozytora na `$XDG_RUNTIME_DIR/luna-shell.sock`.
+///
+/// Obsługuje `launcher-toggle` (`Super+D`) oraz `screenshot<TAB><ścieżka>`
+/// (toast po zapisaniu zrzutu ekranu). Gniazdo jest tworzone tylko przez główny
+/// panel, żeby przy `LUNA_PANELS=all` instancje na dodatkowych monitorach nie
+/// walczyły o ten sam plik.
+fn spawn_launcher_listener(
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    wake: libluna_platform::WakeHandle,
+    screenshots: ScreenshotQueue,
+    screenshot_menu: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    previews: PreviewQueue,
+) {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+
+    let primary = std::env::var("LUNA_OUTPUT")
+        .map(|value| value.trim().is_empty() || value.trim() == "0")
+        .unwrap_or(true);
+    if !primary {
+        return;
+    }
+
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| libluna_core::runtime::ensure_runtime_dir().ok().flatten());
+    let Some(runtime) = runtime else {
+        return;
+    };
+    let path = runtime.join("luna-shell.sock");
+    let _ = std::fs::remove_file(&path);
+    let Ok(listener) = std::os::unix::net::UnixListener::bind(&path) else {
+        return;
+    };
+    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            // Read one line (commands are short, screenshot paths can be long).
+            //
+            // Czytamy jedną linię (polecenia są krótkie, ścieżki zrzutów mogą być długie).
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 512];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        buffer.extend_from_slice(&chunk[..read]);
+                        if buffer.contains(&b'\n') || buffer.len() >= 4096 {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let command = String::from_utf8_lossy(&buffer);
+            match parse_shell_command(&command) {
+                ShellCommand::LauncherToggle => {
+                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    wake.wake();
+                }
+                ShellCommand::ScreenshotMenu => {
+                    screenshot_menu.store(true, std::sync::atomic::Ordering::Relaxed);
+                    wake.wake();
+                }
+                ShellCommand::Screenshot(path) => {
+                    if let Ok(mut pending) = screenshots.lock() {
+                        pending.push(path);
+                    }
+                    wake.wake();
+                }
+                ShellCommand::Preview { nonce, path } => {
+                    if let Ok(mut pending) = previews.lock() {
+                        pending.push((nonce, path));
+                    }
+                    wake.wake();
+                }
+                ShellCommand::Unknown => {}
+            }
+        }
+    });
 }
 
 /// Woła `f` z usługą powiadomień, jeśli jest już zarejestrowana.
@@ -3868,6 +4511,33 @@ mod tests {
             terminal: false,
             desktop_path: None,
         }
+    }
+
+    #[test]
+    fn parses_compositor_socket_commands() {
+        assert_eq!(
+            parse_shell_command("launcher-toggle\n"),
+            ShellCommand::LauncherToggle
+        );
+        assert_eq!(
+            parse_shell_command("screenshot-menu\n"),
+            ShellCommand::ScreenshotMenu
+        );
+        // Screenshot paths may contain spaces; the rest of the line is kept whole.
+        assert_eq!(
+            parse_shell_command("screenshot\t/home/u/Pictures/a b.png\n"),
+            ShellCommand::Screenshot("/home/u/Pictures/a b.png".to_owned())
+        );
+        assert_eq!(parse_shell_command("screenshot\t\n"), ShellCommand::Unknown);
+        assert_eq!(
+            parse_shell_command("preview\t7\t/run/user/1000/luna-window-preview.png\n"),
+            ShellCommand::Preview {
+                nonce: 7,
+                path: "/run/user/1000/luna-window-preview.png".to_owned(),
+            }
+        );
+        assert_eq!(parse_shell_command("preview\t\n"), ShellCommand::Unknown);
+        assert_eq!(parse_shell_command("other\n"), ShellCommand::Unknown);
     }
 
     #[test]
