@@ -56,11 +56,11 @@ name = "luna-security"
 path = "src/bin/luna-security.rs"
 
 [dependencies]
-libluna-core = { path = "../libluna/crates/libluna-core", version = "0.0.9" }
-libluna-widgets = { path = "../libluna/crates/libluna-widgets", version = "0.0.9" }
-libluna-render = { path = "../libluna/crates/libluna-render", version = "0.0.9" }
-libluna-i18n = { path = "../libluna/crates/libluna-i18n", version = "0.0.9" }
-libluna-platform = { path = "../libluna/crates/libluna-platform", version = "0.0.9" }
+libluna-core = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-core", version = "0.0.9" }
+libluna-widgets = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-widgets", version = "0.0.9" }
+libluna-render = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-render", version = "0.0.9" }
+libluna-i18n = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-i18n", version = "0.0.9" }
+libluna-platform = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-platform", version = "0.0.9" }
 
 libc = "0.2"
 serde = { version = "1.0", features = ["derive"] }

@@ -544,7 +544,7 @@ fn wallpaper_source() -> Option<&'static ImageData> {
         }
         configured_path()
             .and_then(|path| load_path(&path))
-            .or_else(|| decode_png(include_bytes!("../../../assets/branding/paganlinux.png")))
+            .or_else(|| decode_png(include_bytes!("../../assets/branding/paganlinux.png")))
     })
     .as_ref()
 }
@@ -697,7 +697,7 @@ mod tests {
         let lock = Lock::new();
         let mut scene = Scene::new();
         // Podgląd pokazuje wbudowaną tapetę (nie zależy od konfiguracji użytkownika).
-        let background = decode_png(include_bytes!("../../../assets/branding/paganlinux.png"))
+        let background = decode_png(include_bytes!("../../assets/branding/paganlinux.png"))
             .map(|src| Arc::new(cover(&src, 1920, 1080)));
         paint(
             &lock,
