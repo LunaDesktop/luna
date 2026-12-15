@@ -1,5 +1,6 @@
 //! `luna-polkit` — demon agenta uwierzytelniania Polkit dla środowiska Luna.
 
+use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,52 +15,57 @@ fn main() -> Result<(), Box<dyn Error>> {
     libluna_i18n::load_catalogs_from_dirs();
 
     println!("luna-polkit: start agenta uwierzytelniania Polkit");
-    let pending: Arc<Mutex<Option<AuthRequest>>> = Arc::new(Mutex::new(None));
-    let done: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>> = Arc::new(Mutex::new(None));
-
-    let agent = PolkitAgent {
-        pending: Arc::clone(&pending),
-        done: Arc::clone(&done),
-    };
+    let pending: Arc<Mutex<VecDeque<AuthRequest>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let done: Arc<Mutex<HashMap<String, std::sync::mpsc::Sender<()>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
 
     let object_path = "/org/paganlinux/Luna/PolicyKit1/AuthenticationAgent";
     let conn = zbus::blocking::connection::Builder::system()?
-        .serve_at(object_path, agent)?
+        .serve_at(
+            object_path,
+            PolkitAgent {
+                pending: Arc::clone(&pending),
+                done: Arc::clone(&done),
+            },
+        )?
         .build()?;
 
     register_agent(&conn, object_path)?;
     println!("luna-polkit: zarejestrowano w PolicyKit1.Authority");
 
-    loop {
-        let req = {
-            let mut p = pending.lock().unwrap();
-            p.take()
-        };
+    // Osobny uchwyt do kolejki — agent D-Bus jest już własnością połączenia.
+    let ui = PolkitAgent {
+        pending: Arc::clone(&pending),
+        done: Arc::clone(&done),
+    };
 
-        if let Some(req) = req {
-            let started = std::time::Instant::now();
-            // Helper polkit (setuid) sprawdza hasło przez PAM i po sukcesie sam
-            // wysyła `AuthenticationAgentResponse` — nie robimy tego drugi raz.
-            let user = req.user.clone();
-            let cookie = req.cookie.clone();
-            let result = show_dialog(&req, move |password| {
-                verify_agent_request(&user, &cookie, password)
-            });
-            // Odblokowuje `BeginAuthentication` w wątku D-Bus — dopiero teraz
-            // polkitd może zakończyć sesję autoryzacji.
-            if let Some(done) = done.lock().unwrap().take() {
-                let _ = done.send(());
-            }
-            match result {
-                Some(_) => eprintln!(
-                    "luna-polkit: autoryzacja OK ({}), {:.1} s",
-                    req.action_id,
-                    started.elapsed().as_secs_f64()
-                ),
-                None => eprintln!("luna-polkit: autoryzacja anulowana ({})", req.action_id),
-            }
+    loop {
+        let Some(req) = ui.next_request() else {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        };
+        // Żądanie mogło zostać anulowane, zanim zdążyliśmy pokazać okno.
+        if !ui.is_active(&req.cookie) {
+            continue;
         }
 
-        std::thread::sleep(Duration::from_millis(50));
+        let started = std::time::Instant::now();
+        // Helper polkit (setuid) sprawdza hasło przez PAM i po sukcesie sam
+        // wysyła `AuthenticationAgentResponse` — nie robimy tego drugi raz.
+        let user = req.user.clone();
+        let cookie = req.cookie.clone();
+        let result = show_dialog(&req, move |password| {
+            verify_agent_request(&user, &cookie, password)
+        });
+        // Odblokowuje `BeginAuthentication` dokładnie tego żądania (klucz: cookie).
+        ui.complete(&req.cookie);
+        match result {
+            Some(_) => eprintln!(
+                "luna-polkit: autoryzacja OK ({}), {:.1} s",
+                req.action_id,
+                started.elapsed().as_secs_f64()
+            ),
+            None => eprintln!("luna-polkit: autoryzacja anulowana ({})", req.action_id),
+        }
     }
 }

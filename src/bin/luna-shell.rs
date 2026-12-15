@@ -39,7 +39,7 @@ use luna::panel::{
 use luna::theme_schedule::ThemeSchedule;
 
 /// Wysokość powierzchni „chrome” (pasek + launcher + OSD/powiadomienia).
-const CHROME_H: u32 = 680;
+const CHROME_H: u32 = 740;
 /// Szerokość powierzchni „chrome” dla pionowego panelu (mieści launcher i popupy).
 const CHROME_W: u32 = 1000;
 
@@ -47,23 +47,33 @@ const CHROME_W: u32 = 1000;
 /// ~64 px to około jeden wiersz listy — jedno kliknięcie kółka = jeden wiersz.
 const LAUNCHER_SCROLL_PER_NOTCH: f64 = 64.0;
 
+/// Recording is hidden from the screenshot menu until the capture/encode
+/// pipeline is stable. The backend and `luna-control record` stay available
+/// for development; only the user-facing entries are gone.
+///
+/// Nagrywanie jest ukryte w menu zrzutów do czasu ustabilizowania potoku.
+/// Backend i `luna-control record` zostają do testów — znikają tylko pozycje
+/// widoczne dla użytkownika.
+const RECORDING_MENU_ENABLED: bool = false;
+
+/// Suwak trzymany podczas przeciągania (quick panel / popup głośności).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SliderDrag {
+    QuickVolume,
+    QuickBrightness,
+    PopupVolume,
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     // Język z Ustawień Luny (`~/.config/luna/locale.conf`) ma pierwszeństwo
     // przed `LANG`; cała powłoka korzysta z jednego globalnego katalogu.
     libluna_i18n::set_locale(libluna_i18n::preferred_locale());
     libluna_i18n::load_catalogs_from_dirs();
-    let system_dark = std::env::var("LUNA_SYSTEM_DARK")
-        .map(|v| !v.is_empty() && v != "0")
-        .unwrap_or(false);
+    let system_dark = libluna_core::system_dark();
     // Położenie panelu jest znane przed utworzeniem powierzchni — warstwa musi
     // zarezerwować miejsce na właściwej krawędzi. Zmiana w Ustawieniach wymaga
     // ponownego uruchomienia powłoki (robimy to automatycznie, patrz niżej).
     let mut panel_settings = PanelSettings::load();
-    // Wygląd macOS wymaga globalnego menu i docka — do tego czasu ignorujemy
-    // zapisaną wartość, żeby panel nie udawał nieukończonego docka.
-    if !panel_settings.look.available() {
-        panel_settings.look = PanelLook::Luna;
-    }
     let panel_position = panel_settings.position;
     let layer = match panel_position {
         PanelPosition::Top => LayerConfig::top_chrome("luna-shell", THICKNESS as u32, CHROME_H),
@@ -82,6 +92,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         .escape_to_exit(false);
 
     let mut state = PanelState::sample();
+    // Zdjęcie profilowe użytkownika (odświeżane co ~2 s; zero dekodowania na klatkę).
+    let mut avatar_cache = panel::AvatarCache::new();
+    let mut avatar_login = String::new();
+    let mut avatar_checked: Option<Instant> = None;
     let desktop = luna::apps::scan();
     let mut apps = if desktop.is_empty() {
         App::sample()
@@ -112,11 +126,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut animating_popup = ActivePopup::None;
     let mut anim_progress: f64 = 0.0;
     let mut target_progress: f64 = 0.0;
+    // Aktywnie przeciągany suwak (głośność/jasność).
+    let mut slider_drag: Option<SliderDrag> = None;
     // Faza migania kursora w polu wyszukiwania launchera.
     let mut caret_epoch = Instant::now();
     // Menu kontekstowe przycisku taskbara (PPM): zadanie, etykiety i akcje.
     let mut task_menu: Option<TaskMenuState> = None;
     let mut task_menu_hover: Option<usize> = None;
+    // Stack okien jednej aplikacji: lista do wyboru pod przyciskiem taskbara.
+    let mut task_stack: Option<TaskStackState> = None;
+    let mut task_stack_hover: Option<usize> = None;
     // Menu kontekstowe ikony tray’a (DBusMenu).
     let mut tray_context: Option<TrayContextState> = None;
     // Wiersz centrum powiadomień pod kursorem (podświetlenie).
@@ -246,6 +265,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     // with the same code path as a burger click.
     let launcher_toggle = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let launcher_listener_flag = launcher_toggle.clone();
+    // Selene asks the shell to close the launcher when focus moves away.
+    //
+    // Selene prosi powłokę o zamknięcie launchera, gdy focus przechodzi gdzie indziej.
+    let launcher_dismiss = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let launcher_dismiss_listener = launcher_dismiss.clone();
     let mut launcher_listener_started = false;
     let mut launcher_was_open = false;
     // Zrzuty zapisane przez Selene czekają tutaj na toast (gniazdo → wątek UI).
@@ -263,6 +287,21 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Window previews ready to be decoded (socket → UI thread).
     let preview_queue: PreviewQueue = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let preview_listener_queue = preview_queue.clone();
+    // Zdarzenia nagrywania z Selene (start/stop/błąd) czekają tu na toast.
+    //
+    // Recording events from Selene (start/stop/error) wait here for a toast.
+    let record_queue: RecordQueue = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record_listener_queue = record_queue.clone();
+    // `launcher-search<TAB>text` — open the launcher with a prepared query.
+    //
+    // Otwiera launcher z gotowym zapytaniem (przydatne dla skrótów i testów).
+    let launcher_search_slot: LauncherSearchSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let launcher_search_listener = launcher_search_slot.clone();
+    // Stan nagrywania (plik runtime) — kafelek REC i licznik czasu.
+    //
+    // Recording state (runtime file) — the REC tile and its timer.
+    let mut record_info: Option<luna::record::RecordInfo> = luna::record::load();
+    let mut record_check = Instant::now();
     // Tokeny i obraz bieżącego podglądu; token odrzuca spóźnione odpowiedzi.
     //
     // Tokens and image of the current preview; the token drops late replies.
@@ -297,11 +336,27 @@ fn main() -> Result<(), Box<dyn Error>> {
             launcher_listener_started = true;
             spawn_launcher_listener(
                 launcher_listener_flag.clone(),
+                launcher_dismiss_listener.clone(),
                 frame.waker(),
                 screenshot_listener_queue.clone(),
                 screenshot_menu_listener.clone(),
                 preview_listener_queue.clone(),
+                record_listener_queue.clone(),
+                launcher_search_listener.clone(),
             );
+        }
+        if let Ok(mut slot) = launcher_search_slot.lock() {
+            if let Some(text) = slot.take() {
+                launcher.search = text;
+                launcher.category = LauncherCategory::All;
+                launcher.scroll = 0.0;
+                launcher.selected = Some(0);
+                launcher.hover = None;
+                launcher.caret_visible = true;
+                caret_epoch = Instant::now();
+                animating_popup = ActivePopup::Launcher;
+                target_progress = 1.0;
+            }
         }
         if launcher_toggle.swap(false, std::sync::atomic::Ordering::Relaxed) {
             if animating_popup == ActivePopup::Launcher {
@@ -312,6 +367,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                 target_progress = 1.0;
             }
             frame.request_frame();
+        }
+        if launcher_dismiss.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            if animating_popup == ActivePopup::Launcher {
+                target_progress = 0.0;
+                frame.request_frame();
+            }
         }
         // Tell Selene when the launcher opens/closes so it can hand keyboard
         // focus to the shell while it is visible and give it back afterwards.
@@ -340,16 +401,26 @@ fn main() -> Result<(), Box<dyn Error>> {
                 frame.close();
                 return;
             }
-            panel_settings.look = if fresh.look.available() {
-                fresh.look
-            } else {
-                PanelLook::Luna
-            };
+            panel_settings.look = fresh.look;
             // Styl tray’a działa na żywo (bez restartu) — wcześniej zmiana
             // „Ikona i nazwa” była widoczna dopiero po ponownym zalogowaniu.
             panel_settings.tray = fresh.tray;
         }
-        let panel_look = panel_settings.look;
+        // A floating bar would overlap a maximized window. When anything is
+        // maximized, fall back to the classic full-width Luna bar.
+        //
+        // Pływający pasek nachodziłby na zmaksymalizowane okno. Gdy cokolwiek
+        // jest zmaksymalizowane, wracamy do klasycznego paska Luna na całą
+        // szerokość.
+        let any_maximized = state
+            .tasks
+            .iter()
+            .any(|task| task.maximized && !task.minimized);
+        let panel_look = if any_maximized && panel_settings.look == PanelLook::Floating {
+            PanelLook::Luna
+        } else {
+            panel_settings.look
+        };
         // Etykiety tray’a mają sens tylko na poziomym pasku (w pionie nie ma miejsca).
         state.tray_labels = panel_settings.tray.labels() && panel_position.is_horizontal();
         let dt = frame.delta_time();
@@ -357,6 +428,10 @@ fn main() -> Result<(), Box<dyn Error>> {
 
         // Stan bezpieczeństwa czytamy najwyżej co 500 ms; plik jest mały, a mtime
         // pozwala pominąć odświeżanie, gdy daemon nic nie zmienił.
+        if Instant::now() >= record_check {
+            record_check = Instant::now() + std::time::Duration::from_millis(500);
+            record_info = luna::record::load();
+        }
         if Instant::now() >= security_check {
             security_check = Instant::now() + std::time::Duration::from_millis(500);
             let stamp = luna::security::state_stamp();
@@ -553,6 +628,42 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
 
+        // Nagrywanie ekranu: start, zapis pliku albo błąd — wszystko jako toast.
+        //
+        // Screen recording: start, saved file or error — all as a toast.
+        if let Ok(mut pending) = record_queue.lock() {
+            for event in pending.drain(..) {
+                let (summary, body, icon) = match event {
+                    RecordEvent::Started(path) => (
+                        libluna_i18n::tr("Recording started"),
+                        file_name(&path),
+                        IconName::Record,
+                    ),
+                    RecordEvent::Stopped(path) => (
+                        libluna_i18n::tr("Recording saved"),
+                        file_name(&path),
+                        IconName::Video,
+                    ),
+                    RecordEvent::Error(message) => (
+                        libluna_i18n::tr("Recording failed"),
+                        message,
+                        IconName::Info,
+                    ),
+                };
+                let mut notification =
+                    Notification::new(libluna_i18n::tr("Screen recording"), summary, body)
+                        .with_icon(icon);
+                notification.timeout = 4.0;
+                if dnd {
+                    notification.closed = true;
+                    notes.record(notification);
+                } else {
+                    notes.push(notification);
+                }
+                unseen += 1;
+            }
+        }
+
         // Podglądy okien: dekodujemy tylko odpowiedź dla bieżącego żądania.
         //
         // Window previews: decode only the reply for the current request.
@@ -570,7 +681,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .map(|index| pending.remove(index));
             pending.clear();
             if let Some((nonce, path)) = chosen {
-                if let Ok(bytes) = std::fs::read(&path) {
+                if let Some(bytes) = read_preview_file(std::path::Path::new(&path)) {
                     if let Some(image) = libluna_render::wallpaper::decode_png(&bytes) {
                         preview_image = Some((nonce, std::sync::Arc::new(image)));
                     }
@@ -582,7 +693,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         let size = frame.size;
         let theme = &frame.theme;
         let text = frame.text;
-        let bar = if theme.panel.float.unwrap_or(panel_look == PanelLook::MacOs) {
+        let bar = if !any_maximized
+            && theme
+                .panel
+                .float
+                .unwrap_or(panel_look == PanelLook::Floating)
+        {
             panel::floating_bar(size, THICKNESS, panel_position)
         } else {
             panel::bar_rect(size, THICKNESS, panel_position)
@@ -625,6 +741,26 @@ fn main() -> Result<(), Box<dyn Error>> {
                 actions.push(panel::TaskMenuAction::ScreenshotAll);
                 labels.push(libluna_i18n::tr("Region"));
                 actions.push(panel::TaskMenuAction::ScreenshotRegion);
+                // Nagrywanie: jeden kafelek „Stop” albo trzy warianty startu.
+                // Ukryte do czasu ustabilizowania potoku (RECORDING_MENU_ENABLED).
+                //
+                // Recording: one “Stop” tile, or ways to start. Hidden until the
+                // pipeline is stable.
+                if RECORDING_MENU_ENABLED {
+                    if record_info.is_some() {
+                        labels.push(libluna_i18n::tr("Stop recording"));
+                        actions.push(panel::TaskMenuAction::RecordStop);
+                    } else {
+                        labels.push(libluna_i18n::tr("Record screen"));
+                        actions.push(panel::TaskMenuAction::RecordStart);
+                        labels.push(libluna_i18n::tr("Record with audio"));
+                        actions.push(panel::TaskMenuAction::RecordStartAudio);
+                        labels.push(libluna_i18n::tr("Record region"));
+                        actions.push(panel::TaskMenuAction::RecordRegion);
+                        labels.push(libluna_i18n::tr("Record region with audio"));
+                        actions.push(panel::TaskMenuAction::RecordRegionAudio);
+                    }
+                }
                 let rect =
                     panel::screenshot_pill_rect_at(bar, panel_position, &labels, theme, text);
                 task_menu = Some(TaskMenuState {
@@ -785,6 +921,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                 power_saver = profile == "power-saver";
             }
         }
+        // Awatar: reakcja na zmianę w Ustawieniach bez restartu powłoki.
+        if avatar_login != state.user
+            || avatar_checked.map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(2))
+        {
+            avatar_login = state.user.clone();
+            avatar_checked = Some(Instant::now());
+            avatar_cache.refresh(&state.user);
+            state.avatar = avatar_cache.image();
+        }
         // Jednorazowe zastosowanie zapisanego trybu oszczędzania. Preferujemy
         // `power-profiles-daemon`; bez niego ograniczamy tempo prezentacji kompozytora.
         if !power_sent {
@@ -879,11 +1024,15 @@ fn main() -> Result<(), Box<dyn Error>> {
             ((Instant::now().duration_since(caret_epoch).as_millis() / 530) % 2) == 0;
 
         let lw = LAUNCHER_W.min((content.width() - 80.0).max(320.0));
+        // On short screens the card must still fit under the bar.
+        //
+        // Na niskich ekranach karta musi zmieścić się pod paskiem.
+        let lh = LAUNCHER_H.min((content.height() - 32.0).max(360.0));
         let larea = Rect::from_xywh(
             content.x() + (content.width() - lw) / 2.0,
             content.y() + 24.0,
             lw,
-            LAUNCHER_H,
+            lh,
         );
 
         // Prostokąty przycisków paska
@@ -916,6 +1065,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                     } else if app_menu.is_some() {
                         app_menu = None;
                         app_menu_hover = None;
+                    } else if task_stack.is_some() {
+                        task_stack = None;
                     } else if animating_popup == ActivePopup::Launcher
                         && !launcher.search.is_empty()
                     {
@@ -994,10 +1145,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                         }
                         0xff52 | 0xff54 => {
                             let dy = if ke.keysym == 0xff52 { -1 } else { 1 };
-                            let count = launcher.visible_apps(&apps).len();
-                            launcher.navigate(count, 0, dy);
-                            panel::ensure_selection_visible_count(
-                                count,
+                            let entries = launcher.entries(&apps);
+                            launcher.navigate_entries(&entries, dy);
+                            panel::ensure_selection_visible(
+                                &apps,
                                 &mut launcher,
                                 larea,
                                 &frame.theme,
@@ -1005,24 +1156,24 @@ fn main() -> Result<(), Box<dyn Error>> {
                             );
                         }
                         0xff51 | 0xff53 => {
+                            // Lewo/prawo przełącza chipy kategorii.
+                            //
+                            // Left/right cycle the category chips.
                             let dx = if ke.keysym == 0xff51 { -1 } else { 1 };
-                            let count = launcher.visible_apps(&apps).len();
-                            launcher.navigate(count, dx, 0);
-                            panel::ensure_selection_visible_count(
-                                count,
-                                &mut launcher,
-                                larea,
-                                &frame.theme,
-                                text,
-                            );
+                            launcher.cycle_category(&apps, dx);
                         }
                         0xff0d | 0xff8d => {
-                            let filtered = launcher.visible_apps(&apps);
-                            if let Some(i) = launcher.selected_index(filtered.len()) {
-                                if let Some(app) = filtered.get(i) {
-                                    launch_from_launcher(&mut launcher, app);
+                            let entries = launcher.entries(&apps);
+                            if let Some(index) = launcher.selected_entry_index(&entries) {
+                                let close = activate_launcher_entry(
+                                    &mut launcher,
+                                    &apps,
+                                    &entries[index],
+                                    &mut clipboard_pending,
+                                );
+                                if close {
+                                    target_progress = 0.0;
                                 }
-                                target_progress = 0.0;
                             }
                         }
                         _ => {
@@ -1075,28 +1226,19 @@ fn main() -> Result<(), Box<dyn Error>> {
                     let dir = if vertical { se.dy } else { se.dx };
                     if animating_popup == ActivePopup::Launcher && target_progress > 0.0 {
                         if larea.contains(se.position) {
-                            let filtered_len = launcher.visible_apps(&apps).len();
-                            if launcher.view == panel::LauncherView::Carousel {
-                                let steps = (notches.round() as i64).clamp(-3, 3);
-                                if steps != 0 {
-                                    // W dół (dodatnie) → następna karta.
-                                    launcher.navigate(filtered_len, steps, 0);
-                                }
-                            } else {
-                                let max = panel::launcher_scroll_max_count(
-                                    filtered_len,
-                                    &launcher,
-                                    larea,
-                                    &frame.theme,
-                                    text,
-                                );
-                                // Kółko w górę (dy < 0) → przewijamy listę w górę.
-                                launcher.scroll_by_notches(notches, LAUNCHER_SCROLL_PER_NOTCH, max);
-                            }
+                            let max = panel::launcher_scroll_max(
+                                &apps,
+                                &launcher,
+                                larea,
+                                &frame.theme,
+                                text,
+                            );
+                            // Kółko w górę (dy < 0) → przewijamy listę w górę.
+                            launcher.scroll_by_notches(notches, LAUNCHER_SCROLL_PER_NOTCH, max);
                             // Po przewinięciu zawartość pod kursorem mogła się zmienić.
                             launcher.hover = hover.position().and_then(|p| {
                                 if larea.contains(p) {
-                                    panel::launcher_app_at(
+                                    panel::launcher_entry_at(
                                         &apps,
                                         &launcher,
                                         larea,
@@ -1176,6 +1318,50 @@ fn main() -> Result<(), Box<dyn Error>> {
                     }
                 }
 
+                // Przeciąganie suwaków: wartość z osi X, także gdy kursor
+                // wyjedzie pionowo poza tor.
+                Event::PointerMotion { position, .. } if slider_drag.is_some() => {
+                    match slider_drag {
+                        Some(SliderDrag::QuickVolume)
+                            if animating_popup == ActivePopup::Quick && target_progress > 0.0 =>
+                        {
+                            let qrect =
+                                panel::quick_panel_rect_at(bar, panel_position, &frame.theme);
+                            let value = panel::quick_volume_value(qrect, &frame.theme, *position);
+                            luna::system::set_volume(value);
+                            volume_pct = value;
+                        }
+                        Some(SliderDrag::QuickBrightness)
+                            if animating_popup == ActivePopup::Quick && target_progress > 0.0 =>
+                        {
+                            let qrect =
+                                panel::quick_panel_rect_at(bar, panel_position, &frame.theme);
+                            let value =
+                                panel::quick_brightness_value(qrect, &frame.theme, *position);
+                            if brightness_state.is_some() {
+                                luna::system::set_brightness(value);
+                                brightness_state = Some(value);
+                            }
+                        }
+                        Some(SliderDrag::PopupVolume)
+                            if animating_popup == ActivePopup::Volume && target_progress > 0.0 =>
+                        {
+                            let vrect = panel::volume_popup_rect_at(
+                                bar,
+                                panel_position,
+                                &frame.theme,
+                                sound_sources.len(),
+                            );
+                            let value = panel::volume_popup_level(vrect, &frame.theme, *position);
+                            luna::system::set_volume(value);
+                            volume_pct = value;
+                        }
+                        // Popup zamknięty w trakcie przeciągania — koniec gestu.
+                        Some(_) => slider_drag = None,
+                        None => {}
+                    }
+                }
+
                 // Modal zgody: podświetlenie przycisków.
                 Event::PointerMotion { position, .. } if !security_snapshot.prompts.is_empty() => {
                     let layout = panel::security_dialog_layout(size, &frame.theme);
@@ -1196,7 +1382,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     if animating_popup == ActivePopup::Launcher && target_progress > 0.0 =>
                 {
                     launcher.hover = if larea.contains(*position) {
-                        panel::launcher_app_at(
+                        panel::launcher_entry_at(
                             &apps,
                             &launcher,
                             larea,
@@ -1286,7 +1472,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         && animating_popup == ActivePopup::Launcher
                         && target_progress > 0.0 =>
                 {
-                    if let Some(i) = panel::launcher_app_at(
+                    if let Some(entry_index) = panel::launcher_entry_at(
                         &apps,
                         &launcher,
                         larea,
@@ -1294,17 +1480,41 @@ fn main() -> Result<(), Box<dyn Error>> {
                         text,
                         pe.position,
                     ) {
-                        if let Some(anchor) =
-                            panel::launcher_app_rect(&apps, &launcher, larea, &frame.theme, text, i)
+                        let entries = launcher.entries(&apps);
+                        if let Some(panel::LauncherEntry::App { index }) = entries.get(entry_index)
                         {
-                            let rows = app_menu_rows(&apps[i], launcher.is_pinned(&apps[i]));
-                            let bounds = Rect::from_xywh(0.0, 0.0, size.width, size.height);
-                            let rect = panel::app_menu_rect(anchor, &rows, bounds, &frame.theme);
-                            app_menu = Some(AppMenuState { app: i, rect, rows });
-                            app_menu_hover = None;
-                            if stats {
-                                eprintln!("luna-shell: menu aplikacji {:?}", apps[i].name);
+                            let app_index = *index;
+                            if let Some(anchor) = panel::launcher_entry_rect(
+                                &apps,
+                                &launcher,
+                                larea,
+                                &frame.theme,
+                                text,
+                                entry_index,
+                            ) {
+                                let rows = app_menu_rows(
+                                    &apps[app_index],
+                                    launcher.is_pinned(&apps[app_index]),
+                                );
+                                let bounds = Rect::from_xywh(0.0, 0.0, size.width, size.height);
+                                let rect =
+                                    panel::app_menu_rect(anchor, &rows, bounds, &frame.theme);
+                                app_menu = Some(AppMenuState {
+                                    app: app_index,
+                                    rect,
+                                    rows,
+                                });
+                                app_menu_hover = None;
+                                if stats {
+                                    eprintln!(
+                                        "luna-shell: menu aplikacji {:?}",
+                                        apps[app_index].name
+                                    );
+                                }
                             }
+                        } else {
+                            app_menu = None;
+                            app_menu_hover = None;
                         }
                     } else if larea.contains(pe.position) {
                         // PPM na pustym tle launchera tylko zamyka menu.
@@ -1428,7 +1638,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                                         panel::TaskMenuAction::ScreenshotActive
                                         | panel::TaskMenuAction::ScreenshotAll
                                         | panel::TaskMenuAction::ScreenshotOutput(_)
-                                        | panel::TaskMenuAction::ScreenshotRegion => String::new(),
+                                        | panel::TaskMenuAction::ScreenshotRegion
+                                        | panel::TaskMenuAction::RecordStart
+                                        | panel::TaskMenuAction::RecordStartAudio
+                                        | panel::TaskMenuAction::RecordRegion
+                                        | panel::TaskMenuAction::RecordRegionAudio
+                                        | panel::TaskMenuAction::RecordStop => String::new(),
                                     })
                                     .collect();
                                 if stats {
@@ -1477,6 +1692,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                             target_progress = 0.0;
                         }
                     }
+                }
+
+                // Zwolnienie lewego przycisku kołczy przeciąganie suwaka.
+                Event::PointerButton(pe)
+                    if pe.state == ButtonState::Released && pe.button == PointerButton::Left =>
+                {
+                    slider_drag = None;
                 }
 
                 // Dowolny inny przycisk (prawy/środkowy) zamyka otwarty popup/launcher.
@@ -1625,6 +1847,41 @@ fn main() -> Result<(), Box<dyn Error>> {
                                                     ));
                                                 }
                                             }
+                                            Some(panel::TaskMenuAction::RecordStop) => {
+                                                pending_screenshot = Some((
+                                                    "record stop".to_owned(),
+                                                    Instant::now()
+                                                        + std::time::Duration::from_millis(120),
+                                                ));
+                                            }
+                                            Some(panel::TaskMenuAction::RecordStart) => {
+                                                pending_screenshot = Some((
+                                                    "record start".to_owned(),
+                                                    Instant::now()
+                                                        + std::time::Duration::from_millis(120),
+                                                ));
+                                            }
+                                            Some(panel::TaskMenuAction::RecordStartAudio) => {
+                                                pending_screenshot = Some((
+                                                    "record start audio".to_owned(),
+                                                    Instant::now()
+                                                        + std::time::Duration::from_millis(120),
+                                                ));
+                                            }
+                                            Some(panel::TaskMenuAction::RecordRegion) => {
+                                                pending_screenshot = Some((
+                                                    "record region".to_owned(),
+                                                    Instant::now()
+                                                        + std::time::Duration::from_millis(120),
+                                                ));
+                                            }
+                                            Some(panel::TaskMenuAction::RecordRegionAudio) => {
+                                                pending_screenshot = Some((
+                                                    "record region audio".to_owned(),
+                                                    Instant::now()
+                                                        + std::time::Duration::from_millis(120),
+                                                ));
+                                            }
                                             None => {}
                                         }
                                     }
@@ -1683,6 +1940,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                                     if stats {
                                         eprintln!("luna-shell: quick {:?}", hit);
                                     }
+                                    slider_drag = None;
                                     match hit {
                                         panel::QuickHit::Settings => {
                                             luna::power::perform(
@@ -1770,12 +2028,14 @@ fn main() -> Result<(), Box<dyn Error>> {
                                         panel::QuickHit::Volume(v) => {
                                             luna::system::set_volume(v);
                                             volume_pct = v;
+                                            slider_drag = Some(SliderDrag::QuickVolume);
                                         }
                                         panel::QuickHit::Brightness(v) => {
                                             // Suwak jest aktywny tylko przy realnym podświetleniu.
                                             if brightness_state.is_some() {
                                                 luna::system::set_brightness(v);
                                                 brightness_state = Some(v);
+                                                slider_drag = Some(SliderDrag::QuickBrightness);
                                             }
                                         }
                                         panel::QuickHit::MediaPrevious => {
@@ -1846,9 +2106,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                                         target_progress = 0.0;
                                     }
                                     handled = true;
-                                } else if let Some(hit) =
-                                    panel::launcher_sidebar_at(larea, &frame.theme, text, pos)
-                                {
+                                } else if let Some(hit) = panel::launcher_sidebar_at(
+                                    larea,
+                                    &frame.theme,
+                                    text,
+                                    &launcher.chips(&apps),
+                                    pos,
+                                ) {
                                     match hit {
                                         LauncherSidebarHit::Category(category) => {
                                             launcher.category = category;
@@ -1869,32 +2133,17 @@ fn main() -> Result<(), Box<dyn Error>> {
                                     }
                                     handled = true;
                                 } else if !launcher.search.is_empty()
-                                    && panel::launcher_search_clear_at(
-                                        larea,
-                                        &frame.theme,
-                                        text,
-                                        pos,
-                                    )
+                                    && panel::launcher_search_clear_at(larea, pos)
                                 {
                                     launcher.clear_search();
                                     handled = true;
-                                } else if panel::launcher_rects(larea, &frame.theme, text)
-                                    .search
-                                    .contains(pos)
-                                {
+                                } else if panel::launcher_search_rect(larea).contains(pos) {
                                     // Klik w pole wyszukiwania tylko ustawia fokus —
                                     // nigdy nie zamyka launchera; kursor mruga od nowa.
                                     caret_epoch = Instant::now();
                                     launcher.caret_visible = true;
                                     handled = true;
-                                } else if let Some(v) =
-                                    panel::launcher_view_at(larea, &frame.theme, text, pos)
-                                {
-                                    launcher.view = v;
-                                    launcher.scroll = 0.0;
-                                    launcher.hover = None;
-                                    handled = true;
-                                } else if let Some(i) = panel::launcher_app_at(
+                                } else if let Some(entry_index) = panel::launcher_entry_at(
                                     &apps,
                                     &launcher,
                                     larea,
@@ -1902,8 +2151,18 @@ fn main() -> Result<(), Box<dyn Error>> {
                                     text,
                                     pos,
                                 ) {
-                                    launch_from_launcher(&mut launcher, &apps[i]);
-                                    target_progress = 0.0;
+                                    let entries = launcher.entries(&apps);
+                                    if let Some(entry) = entries.get(entry_index) {
+                                        let close = activate_launcher_entry(
+                                            &mut launcher,
+                                            &apps,
+                                            entry,
+                                            &mut clipboard_pending,
+                                        );
+                                        if close {
+                                            target_progress = 0.0;
+                                        }
+                                    }
                                     handled = true;
                                 } else if larea.contains(pos) {
                                     // Kliknięcie we wnętrze launchera (puste tło) nie zamyka go
@@ -2095,10 +2354,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                                     pos,
                                     sound_sources.len(),
                                 ) {
+                                    slider_drag = None;
                                     match act {
                                         panel::VolumeAction::SetLevel(v) => {
                                             luna::system::set_volume(v);
                                             volume_pct = v;
+                                            slider_drag = Some(SliderDrag::PopupVolume);
                                         }
                                         panel::VolumeAction::StepDown => {
                                             let v = volume_pct.saturating_sub(5);
@@ -2134,8 +2395,18 @@ fn main() -> Result<(), Box<dyn Error>> {
                         }
 
                         if !handled {
+                            // Klik w wiersz listy stacku wybiera konkretne okno.
+                            let stack_member = task_stack.as_ref().and_then(|stack| {
+                                panel::task_stack_row_at(stack.rect, stack.members.len(), pos)
+                                    .map(|row| stack.members[row])
+                            });
                             // Sprawdzamy, czy kliknięto przycisk na pasku (przełączenie lub zamknięcie)
-                            if is_security {
+                            if let Some(member) = stack_member {
+                                if let Some(tl) = &toplevels {
+                                    tl.activate(member);
+                                }
+                                task_stack = None;
+                            } else if is_security {
                                 security_details = true;
                                 target_progress = 0.0;
                             } else if is_burger {
@@ -2231,6 +2502,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                                 if let Some(tl) = &toplevels {
                                     tl.activate(i);
                                 }
+                                task_stack = None;
                                 target_progress = 0.0;
                             } else if let Some(i) = panel::workspace_at_at(
                                 bar,
@@ -2456,13 +2728,19 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
 
-        // Otwarty launcher/popup przechwytuje **całą** powierzchnię panelu. Dzięki temu
-        // kliknięcie poza obrysem (puste tło, inny monitor, dolna część ekranu) trafia
-        // do powłoki i zamyka popup, zamiast aktywować okno pod spodem. Ustawiamy to
-        // **po** obsłudze zdarzeń, żeby zmiana działała już w tej samej klatce.
+        // Popupy (quick panel, Wi-Fi, tray) przechwytują całą powierzchnię, żeby
+        // klik poza obrysem je zamykał. Inaczej jest z **launcherem**: to nakładka
+        // wyszukiwania, więc wskaźnik musi móc wyjść poza kartę i złapać okno
+        // aplikacji pod spodem (przeciąganie przy otwartej wyszukiwarce).
+        //
+        // Popups grab the whole surface so an outside click closes them. The
+        // launcher is different: it is a search overlay, so the pointer must be
+        // able to leave the card and grab a window underneath.
         let popup_open = (animating_popup != ActivePopup::None && target_progress > 0.0)
             || security_modal
             || security_details;
+        let launcher_input = animating_popup == ActivePopup::Launcher && target_progress > 0.0;
+        let security_grab = security_modal || security_details;
         let clock_widget_rect_now = if popup_open {
             None
         } else {
@@ -2480,7 +2758,44 @@ fn main() -> Result<(), Box<dyn Error>> {
             );
             logged_popup = animating_popup;
         }
-        frame.set_input_region(if popup_open {
+        frame.set_input_region(if security_grab {
+            // Zgoda/bezpieczeństwo to prawdziwy modal — cały ekran należy do powłoki.
+            //
+            // Security consent/details is a real modal — the whole screen belongs to the shell.
+            InputRegion::Rects(vec![Rect::from_xywh(
+                0.0,
+                0.0,
+                frame.size.width,
+                frame.size.height,
+            )])
+        } else if launcher_input {
+            // Tylko pasek, karta launchera i jej menu łapią wskaźnik. Reszta ekranu
+            // przechodzi do kompozytora, więc okno pod spodem można złapać i przesunąć
+            // mimo otwartej wyszukiwarki. Karta wjeżdża z góry — margines obejmuje animację.
+            //
+            // Only the bar, the launcher card and its menu capture the pointer. The rest
+            // reaches the compositor, so a window underneath can be grabbed and moved
+            // while the search is open. The card slides in from above, hence the margin.
+            let mut rects = launcher_input_rects(bar, larea);
+            if let Some(menu) = &app_menu {
+                rects.push(Rect::from_xywh(
+                    menu.rect.x() - 4.0,
+                    menu.rect.y() - 4.0,
+                    menu.rect.width() + 8.0,
+                    menu.rect.height() + 8.0,
+                ));
+            }
+            if notes.visible() {
+                let area = Rect::from_xywh(
+                    content.x(),
+                    content.y() + 8.0,
+                    content.width(),
+                    content.height().max(1.0),
+                );
+                rects.push(notes.stack_rect(area));
+            }
+            InputRegion::Rects(rects)
+        } else if popup_open {
             InputRegion::Rects(vec![Rect::from_xywh(
                 0.0,
                 0.0,
@@ -2493,6 +2808,15 @@ fn main() -> Result<(), Box<dyn Error>> {
             // Bez tego przezroczysty pas do 680 px pożerał kliknięcia okien pod nim
             // (nieklikalne menu Zed, przyciski tytułu Firefoksa itd.).
             let mut rects = vec![bar];
+            // Lista stacku okien leży pod paskiem — musi być w regionie wejścia,
+            // inaczej kliknięcia i hover trafiają do okna pod spodem.
+            if let Some(stack) = &task_stack {
+                let left = stack.rect.x().min(stack.anchor.x()) - 4.0;
+                let right = stack.rect.right().max(stack.anchor.right()) + 4.0;
+                let top = stack.anchor.y().min(stack.rect.y());
+                let bottom = stack.anchor.bottom().max(stack.rect.bottom());
+                rects.push(Rect::from_xywh(left, top, right - left, bottom - top));
+            }
             if let Some(widget) = clock_widget_rect_now {
                 rects.push(widget);
             }
@@ -2597,16 +2921,25 @@ fn main() -> Result<(), Box<dyn Error>> {
             hp.and_then(|p| panel::tray_at_at(bar, panel_position, theme, text, &state, p)),
         );
         let launcher_open = animating_popup == ActivePopup::Launcher && target_progress > 0.0;
+        // Hover chipu kategorii wymusza przerysowanie (stary przełącznik widoków
+        // zastąpiły chipy).
+        //
+        // Category-chip hover forces a repaint (the old view switcher is gone).
         let launcher_view_hover = if launcher_open {
-            hp.and_then(|p| {
-                panel::launcher_view_at(larea, theme, text, p).map(|view| view as usize)
-            })
+            let chips = launcher.chips(&apps);
+            hp.and_then(|p| panel::launcher_sidebar_at(larea, theme, text, &chips, p))
+                .and_then(|hit| match hit {
+                    LauncherSidebarHit::Category(category) => {
+                        chips.iter().position(|candidate| *candidate == category)
+                    }
+                    _ => None,
+                })
         } else {
             None
         };
         let launcher_clear_hover = launcher_open
             && !launcher.search.is_empty()
-            && hp.is_some_and(|p| panel::launcher_search_clear_at(larea, theme, text, p));
+            && hp.is_some_and(|p| panel::launcher_search_clear_at(larea, p));
         let quick_hover: Option<panel::QuickHit> =
             if animating_popup == ActivePopup::Quick && target_progress > 0.0 {
                 hp.and_then(|p| {
@@ -2665,15 +2998,83 @@ fn main() -> Result<(), Box<dyn Error>> {
             wifi_hover,
             tray_hover,
             tray_context_hover,
+            // Stack okien: otwarcie/zamknięcie i podświetlony wiersz muszą
+            // wymuszać przerysowanie (sama zmiana wiersza to też nowa klatka).
+            task_stack.as_ref().map(|s| s.group + 1).unwrap_or(0),
+            task_stack_hover.map(|row| row + 1).unwrap_or(0),
         );
+
+        // ── Stack okien: przy grupie >1 okna pokazujemy listę do wyboru. ──
+        //
+        // Group stack picker: a group with more than one window opens a list
+        // under the taskbar button; the pointer can move into that list.
+        let groups = panel::task_groups(&state.tasks);
+        let group_hover = if popup_open {
+            None
+        } else {
+            hp.and_then(|p| panel::task_group_at_at(bar, panel_position, theme, text, &state, p))
+        };
+        if let Some(stack) = &task_stack {
+            // „Mostek” między przyciskiem a listą — wąska szczelina nie może
+            // zamykać stacku, gdy kursor przesuwa się w dół do listy.
+            let left = stack.rect.x().min(stack.anchor.x()) - 4.0;
+            let right = stack.rect.right().max(stack.anchor.right()) + 4.0;
+            let top = stack.anchor.y().min(stack.rect.y());
+            let bottom = stack.anchor.bottom().max(stack.rect.bottom());
+            let bridge = Rect::from_xywh(left, top, right - left, bottom - top);
+            let keep = hp.is_some_and(|p| bridge.contains(p)) || group_hover == Some(stack.group);
+            if popup_open || !keep {
+                task_stack = None;
+            }
+        }
+        if !popup_open {
+            if let Some(group) = group_hover {
+                if groups.get(group).is_some_and(|g| g.len() > 1) {
+                    let rects =
+                        panel::task_group_rects_at(bar, panel_position, theme, text, &state);
+                    if let Some(anchor) = rects.get(group).copied() {
+                        let members = groups[group].indices.clone();
+                        let recreate = task_stack
+                            .as_ref()
+                            .map(|s| s.group != group || s.members != members)
+                            .unwrap_or(true);
+                        if recreate {
+                            let rect = panel::task_stack_rect_at(
+                                anchor,
+                                bar,
+                                panel_position,
+                                members.len(),
+                            );
+                            task_stack = Some(TaskStackState {
+                                group,
+                                anchor,
+                                rect,
+                                members,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        task_stack_hover = task_stack
+            .as_ref()
+            .and_then(|s| hp.and_then(|p| panel::task_stack_row_at(s.rect, s.members.len(), p)));
+        let stacked = group_hover
+            .and_then(|group| groups.get(group))
+            .map(|group| group.len() > 1)
+            .unwrap_or(false)
+            || task_stack.is_some();
 
         // Podgląd okna pod przyciskiem aplikacji: żądanie wysyłamy raz na zmianę
         // celu, a obraz pokazujemy tylko, gdy wrócił z tym samym tokenem.
         //
         // Window preview under an app button: request once per target change and
         // show the image only when it comes back with the same token.
-        let hovered_task =
-            hp.and_then(|p| panel::task_at_at(bar, panel_position, theme, text, &state, p));
+        let hovered_task = if stacked {
+            None
+        } else {
+            hp.and_then(|p| panel::task_at_at(bar, panel_position, theme, text, &state, p))
+        };
         let hovered_title = if popup_open {
             None
         } else {
@@ -2886,6 +3287,19 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
 
+        // Lista okien stacku — pod przyciskiem taskbara, bez animacji.
+        if !popup_open {
+            if let Some(stack) = &task_stack {
+                panel::paint_task_stack(
+                    &mut ctx,
+                    stack.rect,
+                    &state.tasks,
+                    &stack.members,
+                    task_stack_hover,
+                );
+            }
+        }
+
         // Rysowanie wysuniętego popupu/launchera z płynnym ruchem (slide)
         if anim_progress > 0.001 {
             match animating_popup {
@@ -3051,6 +3465,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     });
                     let data = panel::QuickData {
                         user: &state.user,
+                        avatar: state.avatar.as_ref(),
                         preference,
                         dark: frame.theme.appearance == libluna_core::style::Appearance::Dark,
                         wifi_on,
@@ -3074,10 +3489,36 @@ fn main() -> Result<(), Box<dyn Error>> {
                 ActivePopup::TaskMenu => {
                     if let Some(menu) = &task_menu {
                         if menu.task == usize::MAX {
+                            // The REC tile shows a live timer while recording.
+                            //
+                            // Kafelek REC pokazuje licznik podczas nagrywania.
+                            let labels: Vec<String> = match &record_info {
+                                Some(info) => menu
+                                    .labels
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(index, label)| {
+                                        if matches!(
+                                            menu.actions.get(index),
+                                            Some(panel::TaskMenuAction::RecordStop)
+                                        ) {
+                                            format!(
+                                                "{label} · {}",
+                                                luna::record::format_elapsed(
+                                                    luna::record::elapsed_ms(info)
+                                                )
+                                            )
+                                        } else {
+                                            label.clone()
+                                        }
+                                    })
+                                    .collect(),
+                                None => menu.labels.clone(),
+                            };
                             panel::paint_screenshot_menu(
                                 &mut ctx,
                                 menu.rect,
-                                &menu.labels,
+                                &labels,
                                 &menu.actions,
                                 task_menu_hover,
                             );
@@ -3343,6 +3784,20 @@ type BusSlot = std::sync::Arc<std::sync::Mutex<Option<NotificationsBus>>>;
 ///
 /// Paths of screenshots written by Selene, waiting for a toast.
 type ScreenshotQueue = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+/// Recording events from Selene, waiting for a toast.
+///
+/// Zdarzenia nagrywania z Selene, czekające na toast.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RecordEvent {
+    Started(String),
+    Stopped(String),
+    Error(String),
+}
+type RecordQueue = std::sync::Arc<std::sync::Mutex<Vec<RecordEvent>>>;
+/// Prepared launcher query from `launcher-search<TAB>text`.
+///
+/// Gotowe zapytanie launchera z `launcher-search<TAB>tekst`.
+type LauncherSearchSlot = std::sync::Arc<std::sync::Mutex<Option<String>>>;
 /// Gotowe podglądy okien: `(nonce, ścieżka PNG)`.
 ///
 /// Finished window previews, waiting to be decoded: `(nonce, PNG path)`.
@@ -3360,6 +3815,16 @@ struct TaskMenuState {
     ///
     /// Nazwy wyjść dla menu zrzutów (`ScreenshotOutput(index)`).
     outputs: Vec<String>,
+}
+
+/// Lista okien jednej aplikacji (stack) pokazywana pod przyciskiem taskbara.
+struct TaskStackState {
+    /// Indeks grupy w `panel::task_groups`.
+    group: usize,
+    /// Prostokąt przycisku, pod którym wisi lista.
+    anchor: Rect,
+    rect: Rect,
+    members: Vec<usize>,
 }
 
 /// Otwarte menu kontekstowe ikony tray’a.
@@ -3525,12 +3990,15 @@ fn reload_apps(apps: &mut Vec<App>, launcher: &mut Launcher, reset: bool) -> boo
     luna::apps::refresh_icon_names();
     *apps = App::from_desktop(&desktop);
     launcher.hover = None;
+    if !launcher.chips(apps).contains(&launcher.category) {
+        launcher.category = LauncherCategory::All;
+    }
     if reset {
         launcher.selected = None;
         launcher.scroll = 0.0;
         launcher.carousel = 0;
     } else {
-        let len = launcher.visible_apps(apps).len();
+        let len = launcher.entries(apps).len();
         launcher.selected = if len == 0 {
             None
         } else {
@@ -3583,7 +4051,45 @@ fn selene_outputs() -> Vec<(String, String)> {
         .collect()
 }
 
+/// Maksymalny rozmiar pliku podglądu okna czytanego przez powłokę.
+const PREVIEW_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Czyta podgląd tylko z regularnego pliku o ograniczonym rozmiarze.
+///
+/// Odrzuca FIFO, urządzenia i dowiązania, żeby `preview 1 /dev/zero`
+/// nie wyczerpało pamięci powłoki.
+fn read_preview_file(path: &std::path::Path) -> Option<Vec<u8>> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.file_type().is_file() || metadata.len() > PREVIEW_MAX_BYTES {
+        return None;
+    }
+    std::fs::read(path).ok()
+}
+
 /// Wysyła polecenie do Selene (`$XDG_RUNTIME_DIR/luna-control`).
+/// Input region while the launcher is open: the bar and the launcher card only.
+///
+/// Everything else stays transparent to the compositor, so a window underneath
+/// can still be grabbed and dragged while the search field is open.
+///
+/// Region wejścia przy otwartym launcherze: tylko pasek i karta launchera.
+/// Reszta ekranu jest przezroczysta dla kompozytora, więc okno pod spodem daje
+/// się złapać i przeciągnąć mimo otwartego pola wyszukiwania.
+fn launcher_input_rects(bar: Rect, larea: Rect) -> Vec<Rect> {
+    vec![
+        bar,
+        // The card slides in from above; the margin covers the animation.
+        //
+        // Karta wjeżdża z góry; margines obejmuje animację.
+        Rect::from_xywh(
+            larea.x() - 6.0,
+            larea.y() - 34.0,
+            larea.width() + 12.0,
+            larea.height() + 40.0,
+        ),
+    ]
+}
+
 fn control_send(line: &str) {
     use std::io::Write;
     let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") else {
@@ -3601,6 +4107,14 @@ fn control_send(line: &str) {
 #[derive(Debug, PartialEq, Eq)]
 enum ShellCommand {
     LauncherToggle,
+    /// Open the launcher with a prepared search query.
+    ///
+    /// Otwiera launcher z gotowym zapytaniem.
+    LauncherSearch(String),
+    /// Selene reports that focus moved away from the open launcher.
+    ///
+    /// Selene zgłasza, że focus odszedł od otwartego launchera.
+    LauncherDismiss,
     ScreenshotMenu,
     Screenshot(String),
     /// A finished window preview for request `nonce`.
@@ -3610,6 +4124,10 @@ enum ShellCommand {
         nonce: u64,
         path: String,
     },
+    /// A recording event from Selene.
+    ///
+    /// Zdarzenie nagrywania z Selene.
+    Record(RecordEvent),
     Unknown,
 }
 
@@ -3617,6 +4135,14 @@ fn parse_shell_command(line: &str) -> ShellCommand {
     let line = line.trim_end_matches(['\n', '\r']);
     if line == "launcher-toggle" {
         ShellCommand::LauncherToggle
+    } else if line == "launcher-dismiss" {
+        ShellCommand::LauncherDismiss
+    } else if let Some(text) = line.strip_prefix("launcher-search\t") {
+        if text.is_empty() {
+            ShellCommand::Unknown
+        } else {
+            ShellCommand::LauncherSearch(text.to_owned())
+        }
     } else if line == "screenshot-menu" {
         ShellCommand::ScreenshotMenu
     } else if let Some(path) = line.strip_prefix("screenshot\t") {
@@ -3634,6 +4160,15 @@ fn parse_shell_command(line: &str) -> ShellCommand {
             },
             _ => ShellCommand::Unknown,
         }
+    } else if let Some(rest) = line.strip_prefix("record\t") {
+        let (kind, detail) = rest.split_once('\t').unwrap_or((rest, ""));
+        let detail = detail.trim().to_owned();
+        match kind.trim() {
+            "started" if !detail.is_empty() => ShellCommand::Record(RecordEvent::Started(detail)),
+            "stopped" if !detail.is_empty() => ShellCommand::Record(RecordEvent::Stopped(detail)),
+            "error" if !detail.is_empty() => ShellCommand::Record(RecordEvent::Error(detail)),
+            _ => ShellCommand::Unknown,
+        }
     } else {
         ShellCommand::Unknown
     }
@@ -3647,10 +4182,13 @@ fn parse_shell_command(line: &str) -> ShellCommand {
 /// walczyły o ten sam plik.
 fn spawn_launcher_listener(
     flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    dismiss: std::sync::Arc<std::sync::atomic::AtomicBool>,
     wake: libluna_platform::WakeHandle,
     screenshots: ScreenshotQueue,
     screenshot_menu: std::sync::Arc<std::sync::atomic::AtomicBool>,
     previews: PreviewQueue,
+    records: RecordQueue,
+    launcher_search: LauncherSearchSlot,
 ) {
     use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
@@ -3703,6 +4241,10 @@ fn spawn_launcher_listener(
                     flag.store(true, std::sync::atomic::Ordering::Relaxed);
                     wake.wake();
                 }
+                ShellCommand::LauncherDismiss => {
+                    dismiss.store(true, std::sync::atomic::Ordering::Relaxed);
+                    wake.wake();
+                }
                 ShellCommand::ScreenshotMenu => {
                     screenshot_menu.store(true, std::sync::atomic::Ordering::Relaxed);
                     wake.wake();
@@ -3719,10 +4261,32 @@ fn spawn_launcher_listener(
                     }
                     wake.wake();
                 }
+                ShellCommand::Record(event) => {
+                    if let Ok(mut pending) = records.lock() {
+                        pending.push(event);
+                    }
+                    wake.wake();
+                }
+                ShellCommand::LauncherSearch(text) => {
+                    if let Ok(mut slot) = launcher_search.lock() {
+                        *slot = Some(text);
+                    }
+                    wake.wake();
+                }
                 ShellCommand::Unknown => {}
             }
         }
     });
+}
+
+/// Nazwa pliku z pełnej ścieżki (do treści powiadomienia).
+///
+/// File name from a full path (for the notification body).
+fn file_name(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_owned())
 }
 
 /// Woła `f` z usługą powiadomień, jeśli jest już zarejestrowana.
@@ -3926,6 +4490,69 @@ fn launch_from_launcher(launcher: &mut Launcher, app: &App) {
     luna::launcher_conf::save_from(launcher);
 }
 
+/// Activates a launcher result. Returns `true` when the launcher should close.
+///
+/// Uruchamia wynik launchera. `true` = zamknij launcher.
+fn activate_launcher_entry(
+    launcher: &mut Launcher,
+    apps: &[App],
+    entry: &panel::LauncherEntry,
+    clipboard: &mut Option<String>,
+) -> bool {
+    match entry {
+        panel::LauncherEntry::App { index } => {
+            if let Some(app) = apps.get(*index) {
+                launch_from_launcher(launcher, app);
+            }
+            true
+        }
+        panel::LauncherEntry::File { path, .. } => {
+            open_external(&path.to_string_lossy());
+            true
+        }
+        panel::LauncherEntry::Calculator { result, .. } => {
+            // Enter copies the result; the launcher stays open so the user can
+            // keep editing the expression.
+            //
+            // Enter kopiuje wynik; launcher zostaje otwarty do dalszej edycji.
+            *clipboard = Some(result.clone());
+            false
+        }
+        panel::LauncherEntry::OpenUrl { url } | panel::LauncherEntry::SearchWeb { url, .. } => {
+            open_external(url);
+            true
+        }
+        panel::LauncherEntry::Section(_) => false,
+    }
+}
+
+/// Opens a file or URL with the desktop's default handler.
+///
+/// Otwiera plik lub URL domyślną aplikacją środowiska.
+fn open_external(target: &str) {
+    let mut command = std::process::Command::new("xdg-open");
+    command
+        .arg(target)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    apply_display(&mut command);
+    if command.spawn().is_ok() {
+        return;
+    }
+    // Minimal installs may ship `gio` without `xdg-open`.
+    //
+    // Minimalne instalacje mogą mieć `gio` bez `xdg-open`.
+    let mut fallback = std::process::Command::new("gio");
+    fallback
+        .args(["open", target])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    apply_display(&mut fallback);
+    let _ = fallback.spawn();
+}
+
 /// Uruchamia aplikację, obsługując aplikacje konsolowe w emulatorze terminala oraz odpinając we/wy.
 ///
 /// Każde uruchomienie (i każdy błąd) ląduje w `$XDG_STATE_HOME/luna/apps.log` — bez tego
@@ -3994,20 +4621,47 @@ fn launch_app(app: &App) {
 /// `pkexec` uruchamia agenta polkit Luny (`luna-polkit`), który pokaże okno
 /// z prośbą o hasło administratora. Aplikacje GUI uruchamiamy przez X11
 /// (Xwayland) — root zwykle nie ma dostępu do gniazda Waylanda użytkownika.
+///
+/// `Exec` jest parsowane lokalnie do argv (bez `sh -c`), a program musi być
+/// zaufanym plikiem roota; plik `.desktop` musi leżeć w
+/// `/usr/share/applications` i nie być zapisywalny dla grupy/innych.
 fn launch_app_as_admin(app: &App) {
-    let Some(exec) = app.exec.clone() else {
+    let Some(desktop) = app.desktop_path.as_deref().and_then(trusted_desktop_file) else {
+        log_apps("admin: odmowa — brak zaufanego pliku .desktop");
         return;
     };
-    let mut cmd = Command::new("pkexec");
-    cmd.arg("env");
+    let Some(exec) = app.exec.as_deref() else {
+        return;
+    };
+    let Some((program, args)) = parse_desktop_exec(exec) else {
+        log_apps("admin: odmowa — nie można sparsować Exec");
+        return;
+    };
+    let program = if program.contains('/') {
+        libluna_core::trusted::trusted_absolute_program(std::path::Path::new(&program))
+    } else {
+        libluna_core::trusted::trusted_program(&program)
+    };
+    let (Some(program), Some(pkexec), Some(env)) = (
+        program,
+        libluna_core::trusted::trusted_setuid_program("pkexec"),
+        libluna_core::trusted::trusted_program("env"),
+    ) else {
+        log_apps("admin: odmowa — program lub pkexec nie jest zaufany");
+        return;
+    };
+
+    let mut cmd = Command::new(pkexec);
+    cmd.env_clear();
+    cmd.arg(env)
+        .arg(format!("PATH={}", libluna_core::trusted::SAFE_PATH));
     if let Ok(display) = std::env::var("DISPLAY") {
         cmd.arg(format!("DISPLAY={display}"));
     }
     if let Ok(auth) = std::env::var("XAUTHORITY") {
         cmd.arg(format!("XAUTHORITY={auth}"));
     }
-    // `sh -c` obsługuje argumenty i cudzysłowy z pola `Exec`.
-    cmd.arg("sh").arg("-c").arg(format!("exec {exec}"));
+    cmd.arg(&program).args(&args);
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null());
     match apps_log() {
@@ -4019,9 +4673,117 @@ fn launch_app_as_admin(app: &App) {
         }
     }
     match cmd.spawn() {
-        Ok(_) => log_apps(&format!("admin (pkexec): {exec}")),
-        Err(err) => log_apps(&format!("pkexec nie uruchomił {exec}: {err}")),
+        Ok(_) => log_apps(&format!(
+            "admin (pkexec): {} {:?} [{}]",
+            program.display(),
+            args,
+            desktop.display()
+        )),
+        Err(err) => log_apps(&format!(
+            "pkexec nie uruchomił {}: {err}",
+            program.display()
+        )),
     }
+}
+
+/// Plik `.desktop` musi być regularnym, root-owned plikiem w systemowym katalogu.
+fn trusted_desktop_file(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+
+    let real = std::fs::canonicalize(path).ok()?;
+    if !real.starts_with("/usr/share/applications/") {
+        return None;
+    }
+    let metadata = std::fs::metadata(&real).ok()?;
+    if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+        return None;
+    }
+    Some(real)
+}
+
+/// Rozbija pole `Exec` na argv bez uruchamiania powłoki.
+///
+/// Obsługuje cudzysłowy i backslash jak GLib; kody pól `%f/%F/%u/%U` usuwa,
+/// `%%` zamienia na `%`, a nieznane kody odrzuca.
+fn parse_desktop_exec(exec: &str) -> Option<(String, Vec<String>)> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut started = false;
+    let mut chars = exec.chars();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => match ch {
+                c if c == q => quote = None,
+                '\\' if q == '"' => {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                }
+                c => current.push(c),
+            },
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    started = true;
+                }
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                    started = true;
+                }
+                c if c.is_whitespace() => {
+                    if started {
+                        tokens.push(std::mem::take(&mut current));
+                        started = false;
+                    }
+                }
+                c => {
+                    current.push(c);
+                    started = true;
+                }
+            },
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if started {
+        tokens.push(current);
+    }
+
+    let mut argv = Vec::new();
+    for token in tokens {
+        let cleaned = strip_desktop_field_codes(&token)?;
+        if !cleaned.is_empty() {
+            argv.push(cleaned);
+        }
+    }
+    if argv.is_empty() {
+        return None;
+    }
+    let program = argv.remove(0);
+    Some((program, argv))
+}
+
+fn strip_desktop_field_codes(value: &str) -> Option<String> {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next()? {
+            '%' => out.push('%'),
+            // Pola plików/adresów są rozwijane przez powłokę/`gio`; tutaj je
+            // pomijamy, bo nie znamy argumentów wybranych przez użytkownika.
+            'f' | 'F' | 'u' | 'U' => {}
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 /// Otwiera Sklep na pakiecie odpowiadającym aplikacji (ścieżka „Odinstaluj”).
@@ -4505,6 +5267,7 @@ mod tests {
             icon: IconName::App,
             theme_icon: None,
             name: name.to_owned(),
+            description: None,
             category: String::new(),
             categories: Vec::new(),
             exec: Some(exec.to_owned()),
@@ -4523,6 +5286,18 @@ mod tests {
             parse_shell_command("screenshot-menu\n"),
             ShellCommand::ScreenshotMenu
         );
+        assert_eq!(
+            parse_shell_command("launcher-search\t2+2\n"),
+            ShellCommand::LauncherSearch("2+2".to_owned())
+        );
+        assert_eq!(
+            parse_shell_command("launcher-search\t\n"),
+            ShellCommand::Unknown
+        );
+        assert_eq!(
+            parse_shell_command("launcher-dismiss\n"),
+            ShellCommand::LauncherDismiss
+        );
         // Screenshot paths may contain spaces; the rest of the line is kept whole.
         assert_eq!(
             parse_shell_command("screenshot\t/home/u/Pictures/a b.png\n"),
@@ -4537,7 +5312,44 @@ mod tests {
             }
         );
         assert_eq!(parse_shell_command("preview\t\n"), ShellCommand::Unknown);
+        // Recording events carry the output file (which may contain spaces).
+        //
+        // Zdarzenia nagrywania niosą ścieżkę pliku (może zawierać spacje).
+        assert_eq!(
+            parse_shell_command("record\tstarted\t/home/u/Videos/a b.mkv\n"),
+            ShellCommand::Record(RecordEvent::Started("/home/u/Videos/a b.mkv".to_owned()))
+        );
+        assert_eq!(
+            parse_shell_command("record\tstopped\t/tmp/a.mkv\n"),
+            ShellCommand::Record(RecordEvent::Stopped("/tmp/a.mkv".to_owned()))
+        );
+        assert_eq!(
+            parse_shell_command("record\terror\tffmpeg nie ma libx264\n"),
+            ShellCommand::Record(RecordEvent::Error("ffmpeg nie ma libx264".to_owned()))
+        );
+        assert_eq!(
+            parse_shell_command("record\tstarted\t\n"),
+            ShellCommand::Unknown
+        );
+        assert_eq!(
+            parse_shell_command("record\tweird\tx\n"),
+            ShellCommand::Unknown
+        );
         assert_eq!(parse_shell_command("other\n"), ShellCommand::Unknown);
+    }
+
+    #[test]
+    fn launcher_input_region_leaves_windows_grabbable() {
+        use libluna_core::Point;
+        let bar = Rect::from_xywh(0.0, 0.0, 1280.0, 40.0);
+        let larea = Rect::from_xywh(300.0, 70.0, 680.0, 500.0);
+        let rects = launcher_input_rects(bar, larea);
+        // The bar and the card still receive clicks...
+        assert!(rects.iter().any(|r| r.contains(Point::new(640.0, 20.0))));
+        assert!(rects.iter().any(|r| r.contains(Point::new(640.0, 300.0))));
+        // ...but a window beside/below the card is reachable, so it can be dragged.
+        assert!(!rects.iter().any(|r| r.contains(Point::new(100.0, 300.0))));
+        assert!(!rects.iter().any(|r| r.contains(Point::new(1000.0, 700.0))));
     }
 
     #[test]
@@ -4607,5 +5419,39 @@ mod tests {
         assert!(app_id_matches_entry("Store", "eu.luna.Store"));
         assert!(!app_id_matches_entry("org.gnome.Nautilus", "eu.luna.Store"));
         assert!(!app_id_matches_entry("", "eu.luna.Store"));
+    }
+
+    #[test]
+    fn parses_desktop_exec_without_shell() {
+        assert_eq!(
+            parse_desktop_exec("firefox %u"),
+            Some(("firefox".to_owned(), Vec::new()))
+        );
+        assert_eq!(
+            parse_desktop_exec("env FOO=bar /usr/bin/app --flag 'two words' %F"),
+            Some((
+                "env".to_owned(),
+                vec![
+                    "FOO=bar".to_owned(),
+                    "/usr/bin/app".to_owned(),
+                    "--flag".to_owned(),
+                    "two words".to_owned()
+                ]
+            ))
+        );
+        assert_eq!(strip_desktop_field_codes("100%%"), Some("100%".to_owned()));
+    }
+
+    #[test]
+    fn rejects_dangerous_desktop_exec() {
+        // Nieznany kod pola i niezamknięty cudzysłów są odrzucane.
+        assert!(parse_desktop_exec("sh -c 'x").is_none());
+        assert!(parse_desktop_exec("app %X").is_none());
+        assert!(parse_desktop_exec("app; rm -rf /").is_some());
+        // Średnik pozostaje zwykłym argumentem, nie operatorem powłoki.
+        assert_eq!(
+            parse_desktop_exec("app; rm -rf /").unwrap().1,
+            vec!["rm".to_owned(), "-rf".to_owned(), "/".to_owned()]
+        );
     }
 }

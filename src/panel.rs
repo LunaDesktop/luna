@@ -4,7 +4,8 @@
 //! panel można renderować headless (podglądy) oraz „na żywo” w sesji Selene.
 //!
 //! Panel ma po lewej **sam przycisk burger** (bez etykiety) — kliknięcie otwiera launcher.
-//! Launcher ma trzy widoki: **lista**, **siatka** i **karuzela**.
+//! Launcher to paleta w stylu spotlight: pole wyszukiwania, chipy kategorii,
+//! lista aplikacji, ostatnie pliki oraz szybkie akcje (kalkulator, URL, sieć).
 
 use libluna_core::holidays::{self, Holiday};
 use libluna_core::style::weight;
@@ -26,9 +27,9 @@ use crate::tray::{TrayIcon, TrayItem, TrayMenuRow, TrayStatus};
 /// Wysokość panelu (piksele logiczne).
 pub const THICKNESS: f64 = 40.0;
 /// Domyślna szerokość karty launchera.
-pub const LAUNCHER_W: f64 = 900.0;
+pub const LAUNCHER_W: f64 = 820.0;
 /// Domyślna wysokość karty launchera.
-pub const LAUNCHER_H: f64 = 600.0;
+pub const LAUNCHER_H: f64 = 640.0;
 /// Bok przycisku zasilania w pasku.
 pub const POWER_BTN: f64 = 24.0;
 /// Szerokość rozwijanego menu zasilania.
@@ -36,9 +37,9 @@ pub const POWER_MENU_W: f64 = 176.0;
 /// Wysokość pozycji menu zasilania.
 pub const POWER_ITEM_H: f64 = 34.0;
 
-const GRID_COLS: usize = 4;
-const GRID_CELL_H: f64 = 76.0;
-const LIST_ROW_H: f64 = 52.0;
+const GRID_COLS: usize = 5;
+const GRID_CELL_H: f64 = 84.0;
+const LIST_ROW_H: f64 = 56.0;
 const CARD_W: f64 = 168.0;
 const CARD_H: f64 = 200.0;
 
@@ -85,6 +86,8 @@ pub struct PanelState {
     pub toggles: Vec<Toggle>,
     /// Nazwa zalogowanego użytkownika.
     pub user: String,
+    /// Zdjęcie profilowe użytkownika (AccountsService / `~/.face`).
+    pub avatar: Option<Arc<ImageData>>,
     /// Okna z kompozytora (`zwlr_foreign_toplevel`) — taskbar na pasku.
     pub tasks: Vec<Task>,
     /// Liczba powiadomień w historii (wysokość centrum powiadomień).
@@ -100,6 +103,42 @@ pub struct PanelState {
     pub security: SecurityIndicators,
     /// Wskaźnik, którego panel jest aktualnie otwarty (podświetlenie akcentem).
     pub active_indicator: Option<IndicatorKind>,
+}
+
+/// Cache zdjęcia profilowego — odświeżany co ~2 s, bez dekodowania PNG na każdą klatkę.
+#[derive(Debug, Default)]
+pub struct AvatarCache {
+    path: Option<std::path::PathBuf>,
+    modified: Option<std::time::SystemTime>,
+    image: Option<Arc<ImageData>>,
+}
+
+impl AvatarCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ładuje zdjęcie, jeśli zmienił się plik (lub jeszcze go nie wczytano).
+    pub fn refresh(&mut self, login: &str) {
+        let path = libluna_core::accounts::avatar_path(login);
+        let modified = path
+            .as_ref()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .and_then(|meta| meta.modified().ok());
+        if self.path == path && self.modified == modified {
+            return;
+        }
+        self.path = path.clone();
+        self.modified = modified;
+        self.image = path
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| libluna_render::wallpaper::decode_png(&bytes))
+            .map(Arc::new);
+    }
+
+    pub fn image(&self) -> Option<Arc<ImageData>> {
+        self.image.clone()
+    }
 }
 
 /// Aktywne wskaźniki prywatności rysowane na pasku.
@@ -240,6 +279,7 @@ impl PanelState {
                 },
             ],
             user: "patryks".to_owned(),
+            avatar: None,
             tasks: vec![
                 Task {
                     title: format!("{} — {}", tr("Files"), tr("Documents")),
@@ -314,7 +354,7 @@ impl LauncherView {
     }
 }
 
-/// Kategoria w bocznym pasku launchera (układ jak w dashboardzie, ale płaski).
+/// Kategoria chipów launchera (spotlight).
 ///
 /// Dopasowanie idzie po kategoriach freedesktop z pliku `.desktop`
 /// ([`App::categories`]) — a gdy ich brak, po zlokalizowanej [`App::category`].
@@ -465,7 +505,7 @@ impl LauncherCategory {
     }
 }
 
-/// Stan launchera (widok + bieżąca karta karuzeli + przewinięcie + wyszukiwanie).
+/// Stan launchera: zapytanie, kategoria, zaznaczenie, przewinięcie i przypięcia.
 #[derive(Debug, Clone, Default)]
 pub struct Launcher {
     pub view: LauncherView,
@@ -478,9 +518,9 @@ pub struct Launcher {
     pub category: LauncherCategory,
     /// Czy kursor pola wyszukiwania jest widoczny w tej klatce (miganie).
     pub caret_visible: bool,
-    /// Pozycja pod kursorem — podświetlenie niezależne od zaznaczenia klawiatury.
-    /// To indeks w **pełnej** liście `apps` (tak zwraca [`launcher_app_at`]),
-    /// a nie w liście po [`Launcher::filter_apps`].
+    /// Pozycja pod kursorem — indeks w liście [`Launcher::entries`].
+    ///
+    /// Hovered entry index (see [`Launcher::entries`]).
     pub hover: Option<usize>,
     /// Klucze aplikacji przypiętych do góry listy (w kolejności przypinania).
     pub pinned: Vec<String>,
@@ -496,29 +536,61 @@ impl Launcher {
     /// Ile ostatnio używanych aplikacji pamiętamy.
     pub const RECENT_LIMIT: usize = 8;
 
-    /// Filtruje i porządkuje aplikacje: przypięte, potem ostatnio używane,
-    /// a na końcu reszta w kolejności alfabetycznej z `apps`.
+    /// Ile aplikacji trafia do sekcji „Często używane”.
     ///
-    /// Kolejność jest częścią kontraktu — indeksy z [`launcher_app_at`],
-    /// nawigacji klawiatury i rysowania muszą się zgadzać.
-    pub fn filter_apps<'a>(&self, apps: &'a [App]) -> Vec<&'a App> {
+    /// How many apps the launcher lists as frequently used.
+    pub const FREQUENT_LIMIT: usize = 5;
+
+    /// Aplikacje do sekcji „Często używane”: przypięte, potem ostatnio
+    /// uruchamiane — wyłącznie te widoczne po filtrze kategorii.
+    ///
+    /// Apps for the “Frequently used” section: pinned first, then recently
+    /// launched, limited to the currently visible set.
+    fn frequent_indices(&self, apps: &[App], visible: &[usize]) -> Vec<usize> {
+        let mut seen = vec![false; apps.len()];
+        let mut out = Vec::new();
+        for key in self.pinned.iter().chain(self.recent.iter()) {
+            if out.len() >= Self::FREQUENT_LIMIT {
+                break;
+            }
+            let Some(index) = apps.iter().position(|app| &app.key() == key) else {
+                continue;
+            };
+            if !seen[index] && visible.contains(&index) {
+                seen[index] = true;
+                out.push(index);
+            }
+        }
+        out
+    }
+
+    /// Indeksy aplikacji po filtrze tekstowym: przypięte, potem ostatnio
+    /// używane, a na końcu reszta w kolejności z `apps`.
+    ///
+    /// Indices into `apps` after the text filter, with pinned/recent first.
+    fn filter_indices(&self, apps: &[App]) -> Vec<usize> {
         let q = self.search.trim().to_lowercase();
         let hit = |a: &App| {
             q.is_empty()
                 || a.name.to_lowercase().contains(&q)
+                || a.description
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(&q)
                 || a.category.to_lowercase().contains(&q)
                 || a.exec.as_deref().unwrap_or("").to_lowercase().contains(&q)
         };
         // Klucze liczymy raz na aplikację — launcher woła tę funkcję co klatkę.
         let keys: Vec<String> = apps.iter().map(App::key).collect();
         let mut used = vec![false; apps.len()];
-        let mut out: Vec<&App> = Vec::with_capacity(apps.len());
+        let mut out: Vec<usize> = Vec::with_capacity(apps.len());
 
-        let mut take = |key: &str, out: &mut Vec<&'a App>| {
+        let mut take = |key: &str, out: &mut Vec<usize>| {
             if let Some(i) = keys.iter().position(|k| k == key) {
                 if !used[i] && hit(&apps[i]) {
                     used[i] = true;
-                    out.push(&apps[i]);
+                    out.push(i);
                 }
             }
         };
@@ -530,10 +602,20 @@ impl Launcher {
         }
         for (i, app) in apps.iter().enumerate() {
             if !used[i] && hit(app) {
-                out.push(app);
+                out.push(i);
             }
         }
         out
+    }
+
+    /// Filtruje aplikacje (referencje) — kontrakt używany przez starsze widoki.
+    ///
+    /// Filters apps into references; kept for the legacy view helpers.
+    pub fn filter_apps<'a>(&self, apps: &'a [App]) -> Vec<&'a App> {
+        self.filter_indices(apps)
+            .into_iter()
+            .map(|index| &apps[index])
+            .collect()
     }
 
     /// Czy aplikacja jest przypięta do góry listy.
@@ -541,23 +623,181 @@ impl Launcher {
         self.pinned.contains(&app.key())
     }
 
-    /// Aplikacje widoczne w launcherze: filtr tekstowy + wybrana kategoria.
+    /// Chipy kategorii, które mają co najmniej jedną aplikację.
     ///
-    /// To **jedno źródło prawdy** dla rysowania, trafień myszą i nawigacji
-    /// klawiaturą — indeksy muszą się zgadzać.
-    pub fn visible_apps<'a>(&self, apps: &'a [App]) -> Vec<&'a App> {
-        let filtered = self.filter_apps(apps);
-        match self.category {
-            LauncherCategory::All => filtered,
-            LauncherCategory::Favorites => filtered
-                .into_iter()
-                .filter(|app| self.is_pinned(app))
-                .collect(),
-            category => filtered
-                .into_iter()
-                .filter(|app| category.matches(app))
-                .collect(),
+    /// Pusta kategoria nie pojawia się w pasku — chipy generują się z listy
+    /// zainstalowanych aplikacji. „Wszystkie” jest zawsze widoczne, a
+    /// „Ulubione” tylko wtedy, gdy istnieje choć jedna przypięta aplikacja.
+    ///
+    /// Chips that actually contain at least one app. Empty categories are not
+    /// shown; “All” is always present and “Favorites” only when something is
+    /// pinned.
+    pub fn chips(&self, apps: &[App]) -> Vec<LauncherCategory> {
+        let mut out = Vec::new();
+        if apps.iter().any(|app| self.is_pinned(app)) {
+            out.push(LauncherCategory::Favorites);
         }
+        out.push(LauncherCategory::All);
+        for category in LauncherCategory::ALL {
+            if matches!(
+                category,
+                LauncherCategory::Favorites | LauncherCategory::All
+            ) {
+                continue;
+            }
+            if apps.iter().any(|app| category.matches(app)) {
+                out.push(category);
+            }
+        }
+        out
+    }
+
+    /// Indeksy aplikacji widocznych w launcherze (filtr tekstowy + kategoria).
+    ///
+    /// A single source of truth for painting, hit-testing and keyboard nav.
+    pub fn visible_indices(&self, apps: &[App]) -> Vec<usize> {
+        self.filter_indices(apps)
+            .into_iter()
+            .filter(|&index| match self.category {
+                LauncherCategory::All => true,
+                LauncherCategory::Favorites => self.is_pinned(&apps[index]),
+                category => category.matches(&apps[index]),
+            })
+            .collect()
+    }
+
+    /// Aplikacje widoczne w launcherze (referencje).
+    ///
+    /// Visible apps as references.
+    pub fn visible_apps<'a>(&self, apps: &'a [App]) -> Vec<&'a App> {
+        self.visible_indices(apps)
+            .into_iter()
+            .map(|index| &apps[index])
+            .collect()
+    }
+
+    /// Buduje pełną listę wyników: akcje, aplikacje i pliki z sekcjami.
+    ///
+    /// Builds the full result list: quick actions, apps and files with sections.
+    pub fn entries(&self, apps: &[App]) -> Vec<LauncherEntry> {
+        use crate::launcher_search::{detect, web_search, QuickAction};
+        let mut out = Vec::new();
+        let query = self.search.trim();
+        let visible = self.visible_indices(apps);
+
+        if query.is_empty() {
+            // Pusty widok: najpierw „Często używane”, potem wszystkie aplikacje.
+            // Ostatnie pliki pokazujemy tylko, gdy użytkownik czegoś szuka.
+            //
+            // Empty view: “Frequently used” first, then all apps. Recent files
+            // only appear once the user actually types a query.
+            if visible.is_empty() {
+                return out;
+            }
+            let frequent = self.frequent_indices(apps, &visible);
+            let mut used = vec![false; apps.len()];
+            for index in &frequent {
+                used[*index] = true;
+            }
+            if !frequent.is_empty() {
+                out.push(LauncherEntry::Section(tr("Frequently used")));
+                out.extend(
+                    frequent
+                        .iter()
+                        .copied()
+                        .map(|index| LauncherEntry::App { index }),
+                );
+            }
+            let rest: Vec<usize> = visible.into_iter().filter(|index| !used[*index]).collect();
+            if !rest.is_empty() {
+                out.push(LauncherEntry::Section(if frequent.is_empty() {
+                    tr("Applications")
+                } else {
+                    tr("All applications")
+                }));
+                out.extend(rest.into_iter().map(|index| LauncherEntry::App { index }));
+            }
+            return out;
+        }
+
+        if let Some(action) = detect(query) {
+            out.push(match action {
+                QuickAction::Calculator { expression, result } => {
+                    LauncherEntry::Calculator { expression, result }
+                }
+                QuickAction::OpenUrl { url } => LauncherEntry::OpenUrl { url },
+                QuickAction::SearchWeb { query, url } => LauncherEntry::SearchWeb { query, url },
+            });
+        }
+        if !visible.is_empty() {
+            out.push(LauncherEntry::Section(tr("Applications")));
+            out.extend(
+                visible
+                    .into_iter()
+                    .map(|index| LauncherEntry::App { index }),
+            );
+        }
+        let files = crate::recent_files::search(query, 6);
+        if !files.is_empty() {
+            out.push(LauncherEntry::Section(tr("Files")));
+            out.extend(files.into_iter().map(file_entry));
+        }
+        if let Some(QuickAction::SearchWeb { query, url }) = web_search(query) {
+            out.push(LauncherEntry::SearchWeb { query, url });
+        }
+        out
+    }
+
+    /// Indeks zaznaczonej pozycji, pomijając nagłówki sekcji.
+    ///
+    /// Selected entry index, skipping section headers.
+    pub fn selected_entry_index(&self, entries: &[LauncherEntry]) -> Option<usize> {
+        if entries.is_empty() {
+            return None;
+        }
+        let start = self.selected.unwrap_or(0).min(entries.len() - 1);
+        (start..entries.len())
+            .chain(0..start)
+            .find(|&index| entries[index].is_selectable())
+    }
+
+    /// Przesuwa zaznaczenie po wynikach (pomija nagłówki sekcji).
+    ///
+    /// Moves the selection through results, skipping section headers.
+    pub fn navigate_entries(&mut self, entries: &[LauncherEntry], delta: isize) {
+        let selectable: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.is_selectable())
+            .map(|(index, _)| index)
+            .collect();
+        if selectable.is_empty() {
+            self.selected = None;
+            return;
+        }
+        let current = self.selected_entry_index(entries);
+        let position = current
+            .and_then(|current| selectable.iter().position(|index| *index == current))
+            .unwrap_or(0);
+        let next = (position as isize + delta).rem_euclid(selectable.len() as isize) as usize;
+        self.selected = Some(selectable[next]);
+        self.hover = None;
+    }
+
+    /// Przełącza kategorię na kolejną/poprzednią z paska chipów.
+    ///
+    /// Cycles the category chips left/right.
+    pub fn cycle_category(&mut self, apps: &[App], delta: isize) {
+        let chips = self.chips(apps);
+        let position = chips
+            .iter()
+            .position(|category| *category == self.category)
+            .unwrap_or(1);
+        let next = (position as isize + delta).rem_euclid(chips.len() as isize) as usize;
+        self.category = chips[next];
+        self.scroll = 0.0;
+        self.selected = Some(0);
+        self.hover = None;
     }
 
     /// Przypina lub odpina aplikację. Zwraca `true`, gdy po zmianie jest przypięta.
@@ -644,6 +884,56 @@ impl Launcher {
     }
 }
 
+/// One row in the launcher: a section header, app, file or quick action.
+///
+/// Jedna pozycja launchera: nagłówek sekcji, aplikacja, plik albo szybka akcja.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LauncherEntry {
+    /// Section header (not selectable).
+    ///
+    /// Nagłówek sekcji (nie da się go zaznaczyć).
+    Section(String),
+    /// Index into the full `apps` slice.
+    ///
+    /// Indeks w pełnej liście `apps`.
+    App {
+        index: usize,
+    },
+    File {
+        path: std::path::PathBuf,
+        name: String,
+        dir: String,
+    },
+    Calculator {
+        expression: String,
+        result: String,
+    },
+    OpenUrl {
+        url: String,
+    },
+    SearchWeb {
+        query: String,
+        url: String,
+    },
+}
+
+impl LauncherEntry {
+    /// Whether the user can select/activate this row.
+    ///
+    /// Czy pozycję można zaznaczyć i uruchomić.
+    pub fn is_selectable(&self) -> bool {
+        !matches!(self, LauncherEntry::Section(_))
+    }
+}
+
+fn file_entry(file: crate::recent_files::RecentFile) -> LauncherEntry {
+    LauncherEntry::File {
+        path: file.path,
+        name: file.name,
+        dir: file.dir,
+    }
+}
+
 /// Pozycja w launcherze.
 #[derive(Debug, Clone)]
 pub struct App {
@@ -652,6 +942,8 @@ pub struct App {
     /// Nazwa ikony z pliku `.desktop` (np. `firefox`) — używana przez zestaw zewnętrzny.
     pub theme_icon: Option<String>,
     pub name: String,
+    /// `Comment` z pliku `.desktop` — podtytuł w spotlightowym launcherze.
+    pub description: Option<String>,
     /// Krótki opis/kategoria (widok listy).
     pub category: String,
     /// Pełne kategorie freedesktop z pliku `.desktop` (np. `AudioVideo`, `WebBrowser`).
@@ -702,6 +994,7 @@ impl App {
                 icon: *i,
                 theme_icon: None,
                 name: tr(n),
+                description: None,
                 category: tr(c),
                 categories: vec![(*c).to_owned()],
                 exec: None,
@@ -718,6 +1011,7 @@ impl App {
                 icon: crate::apps::icon_for(d),
                 theme_icon: d.icon.clone(),
                 name: d.name.clone(),
+                description: d.comment.clone(),
                 category: d.categories.first().cloned().unwrap_or_default(),
                 categories: d.categories.clone(),
                 exec: Some(d.exec.clone()),
@@ -1673,8 +1967,38 @@ fn slider_value(track: Rect, p: Point) -> Option<u8> {
     if !r.contains(p) {
         return None;
     }
-    let f = ((p.x - track.x()) / track.width().max(1.0)).clamp(0.0, 1.0);
-    Some((f * 100.0).round() as u8)
+    Some(slider_axis_value(track, p))
+}
+
+/// Wartość z osi X toru (0–100); bez sprawdzania Y — przy przeciąganiu kursor
+/// może wyjechać poza tor, a wartość ma dalej podążać za nim.
+fn slider_axis_value(track: Rect, p: Point) -> u8 {
+    let fraction = ((p.x - track.x()) / track.width().max(1.0)).clamp(0.0, 1.0);
+    (fraction * 100.0).round() as u8
+}
+
+/// Wartość suwaka głośności w panelu szybkim (drag poza torem też działa).
+pub fn quick_volume_value(rect: Rect, theme: &Theme, p: Point) -> u8 {
+    slider_axis_value(quick_layout(rect, theme).volume, p)
+}
+
+/// Wartość suwaka jasności w panelu szybkim.
+pub fn quick_brightness_value(rect: Rect, theme: &Theme, p: Point) -> u8 {
+    slider_axis_value(quick_layout(rect, theme).brightness, p)
+}
+
+/// Wartość suwaka w popupie głośności (ten sam tor, który rysuje `paint`).
+pub fn volume_popup_level(rect: Rect, theme: &Theme, p: Point) -> u8 {
+    let pad = theme.spacing.lg;
+    let icon_sz = 18.0;
+    let slider_y = rect.y() + pad + icon_sz + theme.spacing.lg;
+    let track = Rect::from_xywh(
+        rect.x() + pad,
+        slider_y,
+        (rect.width() - 2.0 * pad).max(1.0),
+        12.0,
+    );
+    slider_axis_value(track, p)
 }
 
 pub fn quick_hit(rect: Rect, theme: &Theme, p: Point) -> Option<QuickHit> {
@@ -1793,9 +2117,9 @@ fn paint_quick_tile(
     let t = ctx.theme;
     let (bg, fg, sub_fg) = if active {
         (
+            t.colors.accent.scale_alpha(0.14),
             t.colors.accent,
-            t.colors.accent_fg,
-            t.colors.accent_fg.scale_alpha(0.82),
+            t.colors.accent.scale_alpha(0.82),
         )
     } else {
         (
@@ -1809,26 +2133,18 @@ fn paint_quick_tile(
         )
     };
     ctx.scene.fill_rounded_rect(rect, t.radius.medium, bg);
-    if !active {
-        ctx.scene.stroke_rounded_rect(
-            rect,
-            t.radius.medium,
-            if hovered { 1.5 } else { 1.0 },
-            if hovered {
-                t.colors.accent.scale_alpha(0.55)
-            } else {
-                t.colors.border
-            },
-        );
-    } else if hovered {
-        // Aktywny kafelek ma już tło akcentu — hover zaznaczamy jaśniejszą obwódką.
-        ctx.scene.stroke_rounded_rect(
-            rect,
-            t.radius.medium,
-            2.0,
-            t.colors.accent_fg.scale_alpha(0.65),
-        );
-    }
+    ctx.scene.stroke_rounded_rect(
+        rect,
+        t.radius.medium,
+        if hovered { 1.5 } else { 1.0 },
+        if active {
+            t.colors.accent
+        } else if hovered {
+            t.colors.accent.scale_alpha(0.55)
+        } else {
+            t.colors.border
+        },
+    );
 
     let inner = Rect::from_xywh(
         rect.x() + 10.0,
@@ -1906,6 +2222,8 @@ pub struct QuickMedia<'a> {
 /// Dane do narysowania Quick Panelu.
 pub struct QuickData<'a> {
     pub user: &'a str,
+    /// Zdjęcie profilowe (jeśli ustawione) — zamiast inicjału.
+    pub avatar: Option<&'a Arc<ImageData>>,
     pub preference: ThemePreference,
     /// Czy rozwiązany motyw jest ciemny (dla wyróżnienia kafelka „Motyw”).
     pub dark: bool,
@@ -1942,22 +2260,26 @@ pub fn paint_quick_panel(ctx: &mut PaintCtx, rect: Rect, data: &QuickData, hover
         .stroke_rounded_rect(rect, t.radius.large, 1.0, t.colors.border);
 
     // ── Nagłówek: awatar, użytkownik, bateria, przyciski ──
-    ctx.scene
-        .fill_rounded_rect(l.avatar, l.avatar.width() / 2.0, t.colors.accent);
-    let initial = data
-        .user
-        .chars()
-        .next()
-        .map(|c| c.to_uppercase().to_string())
-        .unwrap_or_else(|| "U".to_owned());
-    ctx.label_center(
-        l.avatar.center().x,
-        l.avatar.center().y,
-        &initial,
-        t.typography.heading.size,
-        weight::BOLD,
-        t.colors.accent_fg,
-    );
+    if let Some(image) = data.avatar {
+        paint_avatar_image(ctx, l.avatar, image);
+    } else {
+        ctx.scene
+            .fill_rounded_rect(l.avatar, l.avatar.width() / 2.0, t.colors.accent);
+        let initial = data
+            .user
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "U".to_owned());
+        ctx.label_center(
+            l.avatar.center().x,
+            l.avatar.center().y,
+            &initial,
+            t.typography.heading.size,
+            weight::BOLD,
+            t.colors.accent_fg,
+        );
+    }
 
     let text_x = l.avatar.right() + 12.0;
     let text_w = (l.header_buttons[0].x() - 8.0 - text_x).max(0.0);
@@ -2020,7 +2342,7 @@ pub fn paint_quick_panel(ctx: &mut PaintCtx, rect: Rect, data: &QuickData, hover
             if current == Some(target) {
                 libluna_widgets::hover_fill(t)
             } else {
-                t.colors.shade
+                t.colors.view_bg
             }
         };
         for (i, (r, icon)) in l
@@ -2138,7 +2460,7 @@ pub fn paint_quick_panel(ctx: &mut PaintCtx, rect: Rect, data: &QuickData, hover
 
     // ── Dźwięk i jasność ──
     ctx.scene
-        .fill_rounded_rect(l.settings, t.radius.medium, t.colors.shade);
+        .fill_rounded_rect(l.settings, t.radius.medium, t.colors.view_bg);
     ctx.label_left(
         l.settings.x() + 12.0,
         l.settings.y() + 18.0,
@@ -2238,7 +2560,7 @@ pub fn paint_quick_panel(ctx: &mut PaintCtx, rect: Rect, data: &QuickData, hover
 
     // ── Odtwarzacz ──
     ctx.scene
-        .fill_rounded_rect(l.media, t.radius.medium, t.colors.shade);
+        .fill_rounded_rect(l.media, t.radius.medium, t.colors.view_bg);
     ctx.scene.fill_rounded_rect(
         l.media_art,
         t.radius.small,
@@ -2385,7 +2707,7 @@ pub fn paint_quick_panel(ctx: &mut PaintCtx, rect: Rect, data: &QuickData, hover
             if hit == Some(target) {
                 libluna_widgets::hover_fill(t)
             } else {
-                t.colors.shade
+                t.colors.view_bg
             },
         );
         let size = t.typography.caption.size - 1.0;
@@ -2549,7 +2871,7 @@ pub fn paint_volume_popup(
         if hit == Some(VolumeAction::StepDown) {
             libluna_widgets::hover_fill(t)
         } else {
-            t.colors.shade
+            t.colors.view_bg
         },
     );
     ctx.scene
@@ -2570,7 +2892,7 @@ pub fn paint_volume_popup(
         if hit == Some(VolumeAction::StepUp) {
             libluna_widgets::hover_fill(t)
         } else {
-            t.colors.shade
+            t.colors.view_bg
         },
     );
     ctx.scene
@@ -2591,7 +2913,7 @@ pub fn paint_volume_popup(
     } else if hit == Some(VolumeAction::ToggleMute) {
         (libluna_widgets::hover_fill(t), t.colors.text, tr("Mute"))
     } else {
-        (t.colors.shade, t.colors.text, tr("Mute"))
+        (t.colors.view_bg, t.colors.text, tr("Mute"))
     };
     ctx.scene.fill_rounded_rect(mute_rect, t.radius.small, mbg);
     if !muted {
@@ -2762,15 +3084,6 @@ pub fn paint_wifi_popup(
         },
     );
 
-    ctx.label_left(
-        icon_rect.right() + t.spacing.sm,
-        icon_rect.center().y,
-        &tr("Wi-Fi network"),
-        t.typography.body.size,
-        weight::BOLD,
-        t.colors.text,
-    );
-
     let sw_w = 78.0;
     let sw_h = 24.0;
     let sw_rect = Rect::from_xywh(
@@ -2778,6 +3091,22 @@ pub fn paint_wifi_popup(
         icon_rect.center().y - sw_h / 2.0,
         sw_w,
         sw_h,
+    );
+    // Nagłówek kończy się przed przełącznikiem; w długich tłumaczeniach
+    // („WLAN-Netzwerk”, „Sieć bezprzewodowa”) inaczej wchodzi pod pigułkę.
+    //
+    // The heading stops before the switch; long translations would otherwise
+    // run into the pill.
+    let title_x = icon_rect.right() + t.spacing.sm;
+    let title_max = (sw_rect.x() - title_x - t.spacing.sm).max(0.0);
+    ctx.label_left_fit(
+        title_x,
+        icon_rect.center().y,
+        &tr("Wi-Fi network"),
+        t.typography.body.size,
+        weight::BOLD,
+        t.colors.text,
+        title_max,
     );
     let (sw_bg, sw_fg, sw_lbl) = if wifi_enabled {
         (t.colors.accent, t.colors.accent_fg, tr("On"))
@@ -2825,21 +3154,32 @@ pub fn paint_wifi_popup(
             .fill_rounded_rect(conn_rect, t.radius.small, t.colors.accent.scale_alpha(0.12));
         ctx.scene
             .stroke_rounded_rect(conn_rect, t.radius.small, 1.0, t.colors.accent);
-        ctx.label_left(
+        // Status jest dosunięty do prawej; SSID dostaje tylko miejsce, które
+        // zostaje, i jest skracany wielokropkiem. Bez tego długi SSID wjeżdżał
+        // pod „Połączono” i oba napisy zlewały się w nieczytelne glify.
+        //
+        // The status hugs the right edge; the SSID gets only the remaining room
+        // and is ellipsized. Otherwise a long SSID ran under “Connected” and the
+        // two labels merged into unreadable glyphs.
+        let status = tr("Connected");
+        let status_w = ctx.measure(&status, t.typography.caption.size, weight::NORMAL);
+        ctx.label_right(
+            conn_rect.right() - 10.0,
+            conn_rect.center().y,
+            &status,
+            t.typography.caption.size,
+            weight::NORMAL,
+            t.colors.accent,
+        );
+        let ssid_max = (conn_rect.width() - 20.0 - status_w - 8.0).max(0.0);
+        ctx.label_left_fit(
             conn_rect.x() + 10.0,
             conn_rect.center().y,
             &format!("✓ {ssid}"),
             t.typography.body.size,
             weight::MEDIUM,
             t.colors.accent,
-        );
-        ctx.label_right(
-            conn_rect.right() - 10.0,
-            conn_rect.center().y,
-            &tr("Connected"),
-            t.typography.caption.size,
-            weight::NORMAL,
-            t.colors.accent,
+            ssid_max,
         );
     }
 
@@ -2883,18 +3223,24 @@ pub fn paint_wifi_popup(
             if hovered {
                 libluna_widgets::hover_fill(t)
             } else {
-                t.colors.shade
+                t.colors.view_bg
             },
         );
-        ctx.label_left(
+        let sig_str = format!("{}%", net.signal);
+        let sig_w = ctx.measure(&sig_str, t.typography.caption.size, weight::NORMAL);
+        // Jak w wierszu aktywnej sieci: SSID nie może wchodzić pod procenty.
+        //
+        // As in the connected row: the SSID must not run under the percentage.
+        let ssid_max = (row.width() - 20.0 - sig_w - 8.0).max(0.0);
+        ctx.label_left_fit(
             row.x() + 10.0,
             row.center().y,
             &net.ssid,
             t.typography.body.size,
             weight::NORMAL,
             t.colors.text,
+            ssid_max,
         );
-        let sig_str = format!("{}%", net.signal);
         ctx.label_right(
             row.right() - 10.0,
             row.center().y,
@@ -3739,58 +4085,208 @@ pub fn task_icon(task: &Task) -> IconName {
     crate::apps::icon_for_hint(&task.app_id, &task.title, None, &[], "")
 }
 
-/// Rozmieszczenie przycisków okien (taskbar) w pasku.
+/// Grupa okien jednej aplikacji — stack na pasku zadań z plakietką liczby okien.
+#[derive(Debug, Clone)]
+pub struct TaskGroup {
+    /// Indeksy okien w [`PanelState::tasks`] (w kolejności pojawienia się).
+    pub indices: Vec<usize>,
+    /// Okno reprezentujące grupę: aktywne, inaczej ostatnie.
+    pub primary: usize,
+    /// Ikona aplikacji (z reprezentanta).
+    pub icon: IconName,
+    /// Etykieta: tytuł jednego okna albo nazwa aplikacji dla stacku.
+    pub label: String,
+    /// Czy któryś wariant okna jest aktywny.
+    pub active: bool,
+    /// Wszystkie okna w grupie są zminimalizowane.
+    pub minimized: bool,
+    pub maximized: bool,
+    /// Klucz grupowania (`app_id`; puste `app_id` nie łączy różnych okien).
+    key: String,
+}
+
+impl TaskGroup {
+    /// Liczba okien w stacku.
+    pub fn len(&self) -> usize {
+        self.indices.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
+
+    /// Grupa jednoelementowa — używana na pionowym pasku, gdzie nie stosujemy stacków.
+    fn solo(index: usize, task: &Task) -> Self {
+        Self {
+            indices: vec![index],
+            primary: index,
+            icon: task_icon(task),
+            label: task_label(task),
+            active: task.active,
+            minimized: task.minimized,
+            maximized: task.maximized,
+            key: format!("__vert{index}"),
+        }
+    }
+}
+
+/// Grupuje okna po `app_id`, zachowując kolejność pierwszego wystąpienia.
 ///
-/// Najpierw próbujemy wariantu z ikoną i nazwą. Gdy okien jest dużo i nie mieszczą się
-/// przed zegarem, przechodzimy na **same ikony** (kwadratowe przyciski) — dzięki temu
-/// taskbar nie „przelewa się” poza pasek przy kilkunastu oknach.
-pub fn task_layout(
+/// Okna bez `app_id` dostają unikalny klucz — nie chcemy sklejać przypadkowych
+/// aplikacji tylko dlatego, że kompozytor nie podał identyfikatora.
+pub fn task_groups(tasks: &[Task]) -> Vec<TaskGroup> {
+    let mut groups: Vec<TaskGroup> = Vec::new();
+    for (index, task) in tasks.iter().enumerate() {
+        let key = if task.app_id.trim().is_empty() {
+            format!("__task{index}")
+        } else {
+            task.app_id.clone()
+        };
+        if let Some(group) = groups.iter_mut().find(|g| g.key == key) {
+            group.indices.push(index);
+        } else {
+            groups.push(TaskGroup {
+                indices: vec![index],
+                primary: index,
+                icon: task_icon(task),
+                label: String::new(),
+                active: false,
+                minimized: false,
+                maximized: false,
+                key,
+            });
+        }
+    }
+    for group in &mut groups {
+        group.active = group.indices.iter().any(|&i| tasks[i].active);
+        group.minimized = group.indices.iter().all(|&i| tasks[i].minimized);
+        group.primary = group
+            .indices
+            .iter()
+            .copied()
+            .find(|&i| tasks[i].active)
+            .or_else(|| group.indices.last().copied())
+            .unwrap_or(0);
+        let primary = &tasks[group.primary];
+        group.icon = task_icon(primary);
+        group.maximized = primary.maximized;
+        // Dla stacku pokazujemy nazwę aplikacji, a nie tytuł jednego z okien
+        // (tytuły mogą się różnić, np. karty przeglądarki).
+        group.label = if group.indices.len() == 1 {
+            task_label(primary)
+        } else {
+            crate::apps::name_for_app_id(&primary.app_id)
+                .or_else(|| {
+                    // Tytuły okien często mają formę „Aplikacja — dokument”.
+                    [" — ", " - ", " – ", ": "]
+                        .iter()
+                        .find_map(|sep| {
+                            primary
+                                .title
+                                .split_once(sep)
+                                .map(|(head, _)| head.trim().to_owned())
+                        })
+                        .filter(|head| !head.is_empty())
+                })
+                .unwrap_or_else(|| task_label(primary))
+        };
+    }
+    groups
+}
+
+/// Szerokość plakietki z liczbą okien.
+const TASK_BADGE_W: f64 = 20.0;
+
+/// Rozmieszczenie **grup** okien (stacków) w pasku.
+///
+/// Najpierw próbujemy wariantu z ikoną i nazwą. Gdy grup jest dużo i nie mieszczą się
+/// przed zegarem, przechodzimy na **same ikony** (kwadratowe przyciski).
+///
+/// `clock` to prostokąt zegara/daty: taskbar kończy się przed jego **lewą** krawędzią
+/// (plus [`Theme::spacing`]`::lg`), a nie tylko przed środkiem paska.
+pub fn task_group_layout(
     bar: Rect,
     theme: &Theme,
     text: &TextEngine,
-    tasks: &[Task],
+    groups: &[TaskGroup],
+    clock: Rect,
 ) -> (Vec<Rect>, bool) {
     let t = theme;
     let cy = bar.center().y;
     let cap = t.typography.caption.size;
     let icon = 20.0;
     let start = burger_rect(bar, t).right() + t.spacing.md + 1.0 + t.spacing.md;
-    let limit = bar.center().x - t.spacing.lg;
+    // Zostawiamy świadomy oddech przed centralnym zegarem, nawet gdy panel
+    // ma kilka grup okien. Dzięki temu taskbar nie skleja się z datą.
+    let limit = clock.x() - t.spacing.xl - t.spacing.sm;
+    let badge = |group: &TaskGroup| {
+        if group.len() > 1 {
+            TASK_BADGE_W
+        } else {
+            0.0
+        }
+    };
 
     let layout = |icon_only: bool| {
         let mut x = start;
         let mut rects = Vec::new();
-        for task in tasks {
+        for group in groups {
             let w = if icon_only {
                 2.0 * t.spacing.sm + icon
             } else {
-                let label = task_label(task);
-                (text.measure(&label, cap, weight::MEDIUM).width
+                (text.measure(&group.label, cap, weight::MEDIUM).width
                     + icon
                     + t.spacing.sm
-                    + 2.0 * t.spacing.md)
-                    .min(200.0)
+                    + 2.0 * t.spacing.md
+                    + badge(group))
+                .min(220.0)
             };
             if x + w > limit {
                 break;
             }
             rects.push(Rect::from_xywh(x, cy - 13.0, w, 26.0));
-            x += w + t.spacing.sm;
+            x += w + t.spacing.md;
         }
         rects
     };
 
     let labeled = layout(false);
-    if labeled.len() == tasks.len() {
+    if labeled.len() == groups.len() {
         (labeled, false)
     } else {
         (layout(true), true)
     }
 }
 
+/// Rozmieszczenie przycisków okien (po jednym prostokącie na okno, ale okna
+/// jednej aplikacji dzielą prostokąt swojej grupy).
+pub fn task_layout(
+    bar: Rect,
+    theme: &Theme,
+    text: &TextEngine,
+    tasks: &[Task],
+    clock: Rect,
+) -> (Vec<Rect>, bool) {
+    let groups = task_groups(tasks);
+    let (group_rects, icon_only) = task_group_layout(bar, theme, text, &groups, clock);
+    let mut rects = vec![Rect::ZERO; tasks.len()];
+    for (group, rect) in groups.iter().zip(group_rects) {
+        for &index in &group.indices {
+            rects[index] = rect;
+        }
+    }
+    (rects, icon_only)
+}
+
 /// Rozmieszczenie przycisków okien (bez informacji o trybie ikon).
-pub fn task_rects(bar: Rect, theme: &Theme, text: &TextEngine, tasks: &[Task]) -> Vec<Rect> {
-    task_layout(bar, theme, text, tasks).0
+pub fn task_rects(
+    bar: Rect,
+    theme: &Theme,
+    text: &TextEngine,
+    tasks: &[Task],
+    clock: Rect,
+) -> Vec<Rect> {
+    task_layout(bar, theme, text, tasks, clock).0
 }
 
 /// Akcje menu kontekstowego przycisku okna (PPM).
@@ -3806,6 +4302,16 @@ pub enum TaskMenuAction {
     ScreenshotOutput(usize),
     /// Interaktywne zaznaczenie wycinka.
     ScreenshotRegion,
+    /// Nagraj aktywny ekran (bez audio).
+    RecordStart,
+    /// Nagraj aktywny ekran razem z audio.
+    RecordStartAudio,
+    /// Interaktywne zaznaczenie obszaru do nagrania.
+    RecordRegion,
+    /// Interaktywne zaznaczenie obszaru do nagrania z dźwiękiem.
+    RecordRegionAudio,
+    /// Zatrzymaj trwające nagrywanie.
+    RecordStop,
     /// Schowaj (zminimalizuj) widoczne okno.
     Minimize,
     /// Zmaksymalizuj widoczne okno.
@@ -3953,6 +4459,11 @@ pub fn paint_task_menu(
                 IconName::Monitor
             }
             Some(TaskMenuAction::ScreenshotRegion) => IconName::Maximize,
+            Some(TaskMenuAction::RecordStop) => IconName::Pause,
+            Some(TaskMenuAction::RecordStart)
+            | Some(TaskMenuAction::RecordStartAudio)
+            | Some(TaskMenuAction::RecordRegion)
+            | Some(TaskMenuAction::RecordRegionAudio) => IconName::Record,
             Some(TaskMenuAction::Minimize) => IconName::Minimize,
             Some(TaskMenuAction::Maximize) => IconName::Maximize,
             Some(TaskMenuAction::Restore) => IconName::Minimize,
@@ -3983,79 +4494,121 @@ pub fn paint_task_menu(
     }
 }
 
-// ── Menu zrzutów ekranu (pozioma pastylka) ──
+// ── Menu zrzutów ekranu (karta akcji) ──
 
-/// Wysokość pastylki menu zrzutów.
-pub const SCREENSHOT_PILL_H: f64 = 56.0;
-const SCREENSHOT_CHIP_H: f64 = 38.0;
-const SCREENSHOT_CHIP_PAD: f64 = 12.0;
-const SCREENSHOT_CHIP_GAP: f64 = 8.0;
-const SCREENSHOT_PILL_PAD: f64 = 9.0;
-const SCREENSHOT_ICON: f64 = 18.0;
-const SCREENSHOT_ICON_GAP: f64 = 8.0;
+/// Szerokość karty zrzutów.
+const SHOT_CARD_W: f64 = 520.0;
+/// Wewnętrzny margines karty.
+const SHOT_CARD_PAD: f64 = 12.0;
+/// Wysokość nagłówka karty.
+const SHOT_HEADER_H: f64 = 36.0;
+/// Wysokość głównego kafelka „Aktywny ekran”.
+const SHOT_PRIMARY_H: f64 = 58.0;
+/// Wysokość pozostałych kafelków.
+const SHOT_TILE_H: f64 = 44.0;
+/// Odstęp między elementami karty.
+const SHOT_GAP: f64 = 8.0;
+/// Bok ikony w kafelku.
+const SHOT_ICON: f64 = 18.0;
 
 fn screenshot_icon(action: Option<&TaskMenuAction>) -> IconName {
     match action {
         Some(TaskMenuAction::ScreenshotActive) => IconName::Screenshot,
         Some(TaskMenuAction::ScreenshotAll) => IconName::Grid,
         Some(TaskMenuAction::ScreenshotRegion) => IconName::Maximize,
+        Some(TaskMenuAction::RecordStop) => IconName::Pause,
+        Some(TaskMenuAction::RecordStart)
+        | Some(TaskMenuAction::RecordStartAudio)
+        | Some(TaskMenuAction::RecordRegion)
+        | Some(TaskMenuAction::RecordRegionAudio) => IconName::Record,
         Some(TaskMenuAction::ScreenshotOutput(_)) | None => IconName::Monitor,
         _ => IconName::Screenshot,
     }
 }
 
+fn screenshot_secondary_rows(count: usize) -> usize {
+    let secondary = count.saturating_sub(1);
+    (secondary + 1) / 2
+}
+
+fn screenshot_card_height(count: usize) -> f64 {
+    let rows = screenshot_secondary_rows(count);
+    let secondary = if rows == 0 {
+        0.0
+    } else {
+        SHOT_GAP + rows as f64 * SHOT_TILE_H + rows.saturating_sub(1) as f64 * SHOT_GAP
+    };
+    SHOT_CARD_PAD * 2.0 + SHOT_HEADER_H + SHOT_GAP + SHOT_PRIMARY_H + secondary
+}
+
 fn screenshot_chip_width(label: &str, theme: &Theme, text: &TextEngine) -> f64 {
     let size = theme.typography.body.size;
     let width = text.measure(label, size, weight::MEDIUM).width;
-    (SCREENSHOT_CHIP_PAD * 2.0 + SCREENSHOT_ICON + SCREENSHOT_ICON_GAP + width)
-        .max(SCREENSHOT_CHIP_H)
+    (SHOT_CARD_PAD * 2.0 + SHOT_ICON + SHOT_GAP + width).max(SHOT_TILE_H)
 }
 
-/// Prostokąt pastylki menu zrzutów wyśrodkowanej przy pasku.
+/// Prostokąt karty zrzutów wyśrodkowanej przy pasku.
 ///
-/// Rect of the screenshot pill centered under the bar.
+/// Rect of the screenshot card centered under the bar.
 pub fn screenshot_pill_rect_at(
     bar: Rect,
     position: PanelPosition,
     labels: &[String],
     theme: &Theme,
-    text: &TextEngine,
+    _text: &TextEngine,
 ) -> Rect {
-    let chips: f64 = labels
-        .iter()
-        .map(|label| screenshot_chip_width(label, theme, text))
-        .sum();
-    let gaps = SCREENSHOT_CHIP_GAP * labels.len().saturating_sub(1) as f64;
-    let width = chips + gaps + 2.0 * SCREENSHOT_PILL_PAD;
+    let height = screenshot_card_height(labels.len());
+    let width = SHOT_CARD_W.max(
+        screenshot_chip_width(
+            labels.first().map(String::as_str).unwrap_or(""),
+            theme,
+            _text,
+        ) + SHOT_CARD_PAD * 2.0,
+    );
     let anchor = Rect::from_xywh(bar.center().x, bar.y(), 1.0, bar.height());
-    place_popup(bar, position, anchor, width, SCREENSHOT_PILL_H, 6.0)
+    place_popup(bar, position, anchor, width, height, 6.0)
 }
 
-/// Prostokąty chipów wewnątrz pastylki (ta sama geometria w rysowaniu i trafieniach).
+/// Prostokąty kafelków wewnątrz karty (ta sama geometria w rysowaniu i trafieniach).
 ///
-/// Chip rects inside the pill (the same geometry for painting and hit-testing).
+/// Tile rects inside the card (the same geometry for painting and hit-testing).
 pub fn screenshot_chip_rects(
     pill: Rect,
     labels: &[String],
-    theme: &Theme,
-    text: &TextEngine,
+    _theme: &Theme,
+    _text: &TextEngine,
 ) -> Vec<Rect> {
-    let y = pill.y() + (pill.height() - SCREENSHOT_CHIP_H) / 2.0;
-    let mut x = pill.x() + SCREENSHOT_PILL_PAD;
-    labels
-        .iter()
-        .map(|label| {
-            let width = screenshot_chip_width(label, theme, text);
-            let rect = Rect::from_xywh(x, y, width, SCREENSHOT_CHIP_H);
-            x += width + SCREENSHOT_CHIP_GAP;
-            rect
-        })
-        .collect()
+    if labels.is_empty() {
+        return Vec::new();
+    }
+    let inner_x = pill.x() + SHOT_CARD_PAD;
+    let inner_w = (pill.width() - SHOT_CARD_PAD * 2.0).max(0.0);
+    let primary_y = pill.y() + SHOT_CARD_PAD + SHOT_HEADER_H + SHOT_GAP;
+    let mut rects = vec![Rect::from_xywh(inner_x, primary_y, inner_w, SHOT_PRIMARY_H)];
+
+    let secondary = labels.len() - 1;
+    let rows = screenshot_secondary_rows(labels.len());
+    let col_w = ((inner_w - SHOT_GAP) / 2.0).max(0.0);
+    let start_y = primary_y + SHOT_PRIMARY_H + SHOT_GAP;
+    for index in 0..secondary {
+        let row = index / 2;
+        let col = index % 2;
+        let last_odd = rows > 0 && index + 1 == secondary && secondary % 2 == 1;
+        let width = if last_odd { inner_w } else { col_w };
+        let x = if last_odd {
+            inner_x
+        } else {
+            inner_x + col as f64 * (col_w + SHOT_GAP)
+        };
+        let y = start_y + row as f64 * (SHOT_TILE_H + SHOT_GAP);
+        rects.push(Rect::from_xywh(x, y, width, SHOT_TILE_H));
+    }
+    rects
 }
 
-/// Indeks chipa pastylki pod punktem `p`.
+/// Indeks kafelka karty pod punktem `p`.
 ///
-/// Index of the pill chip under `p`.
+/// Index of the card tile under `p`.
 pub fn screenshot_chip_at(
     pill: Rect,
     labels: &[String],
@@ -4068,9 +4621,9 @@ pub fn screenshot_chip_at(
         .position(|rect| rect.contains(p))
 }
 
-/// Rysuje poziomą pastylkę zrzutów: ikona + czytelna etykieta na chip.
+/// Rysuje kartę zrzutów: nagłówek, duży kafelek aktywnego ekranu i siatkę akcji.
 ///
-/// Draws the horizontal screenshot pill: icon plus a readable chip label.
+/// Draws the screenshot card: header, a large active-screen tile and an action grid.
 pub fn paint_screenshot_menu(
     ctx: &mut PaintCtx,
     pill: Rect,
@@ -4078,38 +4631,101 @@ pub fn paint_screenshot_menu(
     actions: &[TaskMenuAction],
     hovered: Option<usize>,
 ) {
-    let t = ctx.theme;
+    let t = *ctx.theme;
+    let colors = t.colors;
     ctx.scene
-        .fill_rounded_rect(pill, t.radius.medium, t.colors.card_bg);
+        .fill_rounded_rect(pill, t.radius.large, colors.card_bg);
     ctx.scene
-        .stroke_rounded_rect(pill, t.radius.medium, 1.0, t.colors.border);
-    let chips = screenshot_chip_rects(pill, labels, t, ctx.text);
-    let size = t.typography.body.size;
-    for (i, (chip, label)) in chips.iter().zip(labels).enumerate() {
-        if hovered == Some(i) {
-            ctx.scene
-                .fill_rounded_rect(*chip, t.radius.small, libluna_widgets::hover_fill(t));
-        }
+        .stroke_rounded_rect(pill, t.radius.large, 1.0, colors.border);
+
+    // Nagłówek: ikona, tytuł i podpowiedź skrótu.
+    let header_y = pill.y() + SHOT_CARD_PAD;
+    let icon_rect = Rect::from_xywh(
+        pill.x() + SHOT_CARD_PAD,
+        header_y + (SHOT_HEADER_H - SHOT_ICON) / 2.0,
+        SHOT_ICON,
+        SHOT_ICON,
+    );
+    panel_icon(ctx, IconName::Screenshot, icon_rect, colors.text);
+    ctx.label_left(
+        icon_rect.right() + SHOT_GAP,
+        header_y + SHOT_HEADER_H / 2.0,
+        &tr("Screenshot"),
+        t.typography.body.size,
+        weight::BOLD,
+        colors.text,
+    );
+    ctx.label_right(
+        pill.right() - SHOT_CARD_PAD,
+        header_y + SHOT_HEADER_H / 2.0,
+        "Print",
+        t.typography.caption.size,
+        weight::NORMAL,
+        colors.dim_text,
+    );
+
+    for (i, (chip, label)) in screenshot_chip_rects(pill, labels, &t, ctx.text)
+        .iter()
+        .zip(labels)
+        .enumerate()
+    {
+        let primary = i == 0;
+        let hovered = hovered == Some(i);
+        let stopping = matches!(actions.get(i), Some(TaskMenuAction::RecordStop));
+        let (fill, border) = if primary {
+            (
+                colors.accent.scale_alpha(0.18),
+                colors.accent.scale_alpha(0.55),
+            )
+        } else if stopping {
+            (
+                colors.error.scale_alpha(0.16),
+                colors.error.scale_alpha(0.60),
+            )
+        } else if hovered {
+            (libluna_widgets::hover_fill(&t), colors.accent)
+        } else {
+            (colors.view_bg, colors.border)
+        };
+        let radius = if primary {
+            t.radius.medium
+        } else {
+            t.radius.small
+        };
+        ctx.scene.fill_rounded_rect(*chip, radius, fill);
+        ctx.scene.stroke_rounded_rect(*chip, radius, 1.0, border);
+
         let icon_rect = Rect::from_xywh(
-            chip.x() + SCREENSHOT_CHIP_PAD,
-            chip.center().y - SCREENSHOT_ICON / 2.0,
-            SCREENSHOT_ICON,
-            SCREENSHOT_ICON,
+            chip.x() + SHOT_CARD_PAD,
+            chip.center().y - SHOT_ICON / 2.0,
+            SHOT_ICON,
+            SHOT_ICON,
         );
-        panel_icon(
-            ctx,
-            screenshot_icon(actions.get(i)),
-            icon_rect,
-            t.colors.text,
-        );
-        let text_x = icon_rect.right() + SCREENSHOT_ICON_GAP;
+        let icon = if primary {
+            IconName::Monitor
+        } else {
+            screenshot_icon(actions.get(i))
+        };
+        let icon_color = if primary {
+            colors.accent
+        } else if stopping {
+            colors.error
+        } else {
+            colors.text
+        };
+        panel_icon(ctx, icon, icon_rect, icon_color);
+        let text_x = icon_rect.right() + SHOT_GAP;
         ctx.label_left(
             text_x,
             chip.center().y,
             label,
-            size,
-            weight::MEDIUM,
-            t.colors.text,
+            t.typography.body.size,
+            if primary {
+                weight::BOLD
+            } else {
+                weight::MEDIUM
+            },
+            colors.text,
         );
     }
 }
@@ -4279,14 +4895,181 @@ pub fn task_at(
     theme: &Theme,
     text: &TextEngine,
     tasks: &[Task],
+    clock: Rect,
     p: Point,
 ) -> Option<usize> {
     if p.y < bar.y() || p.y > bar.bottom() {
         return None;
     }
-    task_rects(bar, theme, text, tasks)
+    let groups = task_groups(tasks);
+    let (rects, _) = task_group_layout(bar, theme, text, &groups, clock);
+    rects
         .iter()
         .position(|r| p.x >= r.x() - 2.0 && p.x <= r.right() + 2.0)
+        .and_then(|group| groups.get(group))
+        .map(|group| group.primary)
+}
+
+/// Indeks **grupy** (stacku) pod punktem `p`.
+pub fn task_group_at(
+    bar: Rect,
+    theme: &Theme,
+    text: &TextEngine,
+    tasks: &[Task],
+    clock: Rect,
+    p: Point,
+) -> Option<usize> {
+    if p.y < bar.y() || p.y > bar.bottom() {
+        return None;
+    }
+    let groups = task_groups(tasks);
+    let (rects, _) = task_group_layout(bar, theme, text, &groups, clock);
+    rects
+        .iter()
+        .position(|r| p.x >= r.x() - 2.0 && p.x <= r.right() + 2.0)
+}
+
+/// Prostokąty grup (stacków) w poziomym pasku.
+pub fn task_group_rects(
+    bar: Rect,
+    theme: &Theme,
+    text: &TextEngine,
+    tasks: &[Task],
+    clock: Rect,
+) -> Vec<Rect> {
+    let groups = task_groups(tasks);
+    task_group_layout(bar, theme, text, &groups, clock).0
+}
+
+/// Grupa pod punktem dla dowolnej krawędzi paska (pionowy pasek nie grupuje).
+pub fn task_group_at_at(
+    bar: Rect,
+    position: PanelPosition,
+    theme: &Theme,
+    text: &TextEngine,
+    state: &PanelState,
+    p: Point,
+) -> Option<usize> {
+    if position.is_vertical() {
+        return None;
+    }
+    let clock = clock_rect(bar, theme, text, state);
+    task_group_at(bar, theme, text, &state.tasks, clock, p)
+}
+
+/// Prostokąty grup dla dowolnej krawędzi paska.
+pub fn task_group_rects_at(
+    bar: Rect,
+    position: PanelPosition,
+    theme: &Theme,
+    text: &TextEngine,
+    state: &PanelState,
+) -> Vec<Rect> {
+    if position.is_vertical() {
+        return Vec::new();
+    }
+    let clock = clock_rect(bar, theme, text, state);
+    task_group_rects(bar, theme, text, &state.tasks, clock)
+}
+
+/// Wysokość wiersza listy okien w stacku.
+pub const TASK_STACK_ROW_H: f64 = 30.0;
+
+/// Prostokąt listy okien stacku (pod/nad przyciskiem, zależnie od krawędzi paska).
+pub fn task_stack_rect_at(anchor: Rect, bar: Rect, position: PanelPosition, rows: usize) -> Rect {
+    let h = rows as f64 * TASK_STACK_ROW_H + 12.0;
+    place_popup(bar, position, anchor, 300.0, h, 6.0)
+}
+
+/// Wiersz listy okien pod punktem `p`.
+pub fn task_stack_row_at(rect: Rect, rows: usize, p: Point) -> Option<usize> {
+    if !rect.contains(p) {
+        return None;
+    }
+    let inner = Rect::from_xywh(
+        rect.x() + 6.0,
+        rect.y() + 6.0,
+        (rect.width() - 12.0).max(0.0),
+        (rect.height() - 12.0).max(0.0),
+    );
+    if !inner.contains(p) {
+        return None;
+    }
+    let row = ((p.y - inner.y()) / TASK_STACK_ROW_H).floor() as usize;
+    (row < rows).then_some(row)
+}
+
+/// Rysuje listę okien stacku: każdy wiersz to jedno okno aplikacji.
+pub fn paint_task_stack(
+    ctx: &mut PaintCtx,
+    rect: Rect,
+    tasks: &[Task],
+    members: &[usize],
+    hover: Option<usize>,
+) {
+    let t = ctx.theme;
+    let pad = 6.0;
+    ctx.scene
+        .fill_rounded_rect(rect, t.radius.medium, t.colors.card_bg);
+    ctx.scene
+        .stroke_rounded_rect(rect, t.radius.medium, 1.0, t.colors.border);
+    let inner = Rect::from_xywh(
+        rect.x() + pad,
+        rect.y() + pad,
+        (rect.width() - 2.0 * pad).max(0.0),
+        (rect.height() - 2.0 * pad).max(0.0),
+    );
+    let cap = t.typography.body.size;
+    for (row, index) in members.iter().enumerate() {
+        let Some(task) = tasks.get(*index) else {
+            continue;
+        };
+        let r = Rect::from_xywh(
+            inner.x(),
+            inner.y() + row as f64 * TASK_STACK_ROW_H,
+            inner.width(),
+            TASK_STACK_ROW_H,
+        );
+        if hover == Some(row) {
+            ctx.scene
+                .fill_rounded_rect(r, t.radius.small, libluna_widgets::hover_fill(t));
+        }
+        if task.active {
+            ctx.scene.fill_rounded_rect(
+                Rect::from_xywh(r.x() + 1.0, r.y() + 5.0, 2.5, r.height() - 10.0),
+                1.25,
+                t.colors.accent,
+            );
+        }
+        let icon = Rect::from_xywh(r.x() + 8.0, r.center().y - 10.0, 20.0, 20.0);
+        paint_task_icon(
+            ctx,
+            task,
+            icon,
+            if task.active {
+                t.colors.accent
+            } else if task.minimized {
+                t.colors.dim_text
+            } else {
+                t.colors.text
+            },
+        );
+        let text_x = icon.right() + 8.0;
+        let avail = (r.right() - 8.0 - text_x).max(0.0);
+        let title = ellipsize(&task_label(task), avail, cap, weight::MEDIUM, ctx.text);
+        ctx.label_left(
+            text_x,
+            r.center().y,
+            &title,
+            cap,
+            weight::MEDIUM,
+            if task.minimized {
+                t.colors.dim_text
+            } else {
+                t.colors.text
+            },
+        );
+    }
 }
 
 #[cfg(test)]
@@ -4314,21 +5097,55 @@ mod taskbar_tests {
     fn many_tasks_switch_to_icons() {
         let theme = Theme::light();
         let text = TextEngine::system();
-        let bar = Rect::from_xywh(0.0, 0.0, 1280.0, THICKNESS);
+        // Pełna szerokość Full HD — 12 okien musi się zmieścić jako ikony.
+        let bar = Rect::from_xywh(0.0, 0.0, 1920.0, THICKNESS);
         let tasks: Vec<Task> = (0..12)
             .map(|i| Task {
                 title: format!("Bardzo długa nazwa okna numer {i}"),
-                app_id: "app".into(),
+                app_id: format!("app{i}"),
                 active: false,
                 minimized: false,
                 maximized: false,
             })
             .collect();
-        let (rects, icon_only) = task_layout(bar, &theme, &text, &tasks);
+        let clock = Rect::from_xywh(bar.center().x - 120.0, 6.0, 240.0, 28.0);
+        let (rects, icon_only) = task_layout(bar, &theme, &text, &tasks, clock);
         assert!(icon_only, "przy 12 oknach taskbar powinien użyć ikon");
         assert_eq!(rects.len(), tasks.len());
         assert!((rects[0].width() - 32.0).abs() < 0.1);
-        assert!(rects.last().unwrap().right() < bar.center().x);
+        assert!(
+            rects.last().unwrap().right() <= clock.x() - theme.spacing.lg + 0.01,
+            "taskbar wszedł pod zegar"
+        );
+    }
+
+    #[test]
+    fn tasks_stop_before_clock_on_narrow_bar() {
+        let theme = Theme::light();
+        let text = TextEngine::system();
+        let bar = Rect::from_xywh(0.0, 0.0, 1280.0, THICKNESS);
+        let clock = Rect::from_xywh(bar.center().x - 120.0, 6.0, 240.0, 28.0);
+        let tasks: Vec<Task> = (0..20)
+            .map(|i| Task {
+                title: format!("Okno numer {i}"),
+                app_id: format!("app{i}"),
+                active: false,
+                minimized: false,
+                maximized: false,
+            })
+            .collect();
+        let (rects, icon_only) = task_layout(bar, &theme, &text, &tasks, clock);
+        assert!(icon_only);
+        let visible: Vec<Rect> = rects.iter().copied().filter(|r| r.width() > 0.0).collect();
+        assert!(
+            !visible.is_empty(),
+            "przy wąskim pasku powinny zostać ikony"
+        );
+        // Nadmiar okien nie może wejść pod zegar — nawet w trybie ikon.
+        for r in &visible {
+            assert!(r.right() <= clock.x() - theme.spacing.lg + 0.01);
+        }
+        assert!(visible.len() < tasks.len());
     }
 
     #[test]
@@ -4401,20 +5218,151 @@ mod taskbar_tests {
         let pill = screenshot_pill_rect_at(bar, PanelPosition::Top, &labels, &theme, &text);
         let chips = screenshot_chip_rects(pill, &labels, &theme, &text);
         assert_eq!(chips.len(), labels.len());
-        for pair in chips.windows(2) {
-            assert!(pair[1].x() >= pair[0].right(), "chips must not overlap");
+        for (i, a) in chips.iter().enumerate() {
+            for b in chips.iter().skip(i + 1) {
+                assert!(!a.intersects(b), "kafelki nie mogą na siebie nachodzić");
+            }
         }
+        assert!(
+            chips[0].width() > chips[1].width(),
+            "aktywny ekran jest głównym, większym kafelkiem"
+        );
         for chip in &chips {
             assert!(chip.x() >= pill.x() && chip.right() <= pill.right());
             assert!(chip.y() >= pill.y() && chip.bottom() <= pill.bottom());
         }
-        assert!(pill.y() >= bar.bottom(), "pill sits below a top panel");
+        assert!(pill.y() >= bar.bottom(), "karta jest pod górnym panelem");
+        assert_eq!(
+            screenshot_chip_at(pill, &labels, &theme, &text, chips[0].center()),
+            Some(0)
+        );
         assert_eq!(
             screenshot_chip_at(pill, &labels, &theme, &text, chips[2].center()),
             Some(2)
         );
         assert_eq!(
             screenshot_chip_at(pill, &labels, &theme, &text, Point::new(0.0, 0.0)),
+            None
+        );
+    }
+
+    #[test]
+    fn screenshot_card_last_odd_tile_spans_the_row() {
+        let theme = Theme::light();
+        let text = TextEngine::system();
+        let labels = vec![
+            "Active screen".to_owned(),
+            "DP-1 (1920x1080)".to_owned(),
+            "All screens".to_owned(),
+            "Region".to_owned(),
+        ];
+        let bar = Rect::from_xywh(0.0, 0.0, 1280.0, THICKNESS);
+        let pill = screenshot_pill_rect_at(bar, PanelPosition::Top, &labels, &theme, &text);
+        let chips = screenshot_chip_rects(pill, &labels, &theme, &text);
+        assert_eq!(chips.len(), 4);
+        assert!(chips[3].width() > chips[1].width());
+        assert!(chips[3].bottom() <= pill.bottom());
+    }
+
+    #[test]
+    fn screenshot_card_fits_the_record_tiles() {
+        let theme = Theme::light();
+        let text = TextEngine::system();
+        let labels = vec![
+            "Active screen".to_owned(),
+            "DP-1 (1920x1080)".to_owned(),
+            "HDMI-A-1 (1600x900)".to_owned(),
+            "All screens".to_owned(),
+            "Region".to_owned(),
+            "Record screen".to_owned(),
+            "Record with audio".to_owned(),
+            "Record region".to_owned(),
+            "Record region with audio".to_owned(),
+        ];
+        let bar = Rect::from_xywh(0.0, 0.0, 1280.0, THICKNESS);
+        let pill = screenshot_pill_rect_at(bar, PanelPosition::Top, &labels, &theme, &text);
+        let chips = screenshot_chip_rects(pill, &labels, &theme, &text);
+        assert_eq!(chips.len(), labels.len());
+        for (i, a) in chips.iter().enumerate() {
+            assert!(a.bottom() <= pill.bottom());
+            for b in chips.iter().skip(i + 1) {
+                assert!(!a.intersects(b), "kafelki nie mogą na siebie nachodzić");
+            }
+        }
+    }
+
+    #[test]
+    fn same_app_windows_stack_with_badge_geometry() {
+        let theme = Theme::light();
+        let text = TextEngine::system();
+        let bar = Rect::from_xywh(0.0, 0.0, 1280.0, THICKNESS);
+        let clock = Rect::from_xywh(bar.center().x - 120.0, 6.0, 240.0, 28.0);
+        let tasks = vec![
+            Task {
+                title: "Firefox — A".into(),
+                app_id: "firefox".into(),
+                active: false,
+                minimized: false,
+                maximized: false,
+            },
+            Task {
+                title: "Terminal".into(),
+                app_id: "term".into(),
+                active: false,
+                minimized: false,
+                maximized: false,
+            },
+            Task {
+                title: "Firefox — B".into(),
+                app_id: "firefox".into(),
+                active: true,
+                minimized: false,
+                maximized: false,
+            },
+        ];
+        let groups = task_groups(&tasks);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].indices, vec![0, 2]);
+        assert_eq!(groups[0].len(), 2);
+        // Reprezentantem stacku jest aktywne okno.
+        assert_eq!(groups[0].primary, 2);
+
+        let (rects, icon_only) = task_group_layout(bar, &theme, &text, &groups, clock);
+        assert_eq!(rects.len(), 2);
+        assert!(!icon_only);
+        assert!(rects[0].right() < rects[1].x());
+
+        // Oba okna Firefoksa dzielą prostokąt grupy.
+        let per_task = task_rects(bar, &theme, &text, &tasks, clock);
+        assert_eq!(per_task[0], rects[0]);
+        assert_eq!(per_task[2], rects[0]);
+        assert_eq!(per_task[1], rects[1]);
+
+        // Klik w stack trafia w reprezentanta, a grupa ma indeks 0.
+        assert_eq!(
+            task_at(bar, &theme, &text, &tasks, clock, rects[0].center()),
+            Some(2)
+        );
+        assert_eq!(
+            task_group_at(bar, &theme, &text, &tasks, clock, rects[0].center()),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn stack_rows_hit_test() {
+        let bar = Rect::from_xywh(0.0, 0.0, 1280.0, THICKNESS);
+        let anchor = Rect::from_xywh(100.0, 4.0, 120.0, 26.0);
+        let rect = task_stack_rect_at(anchor, bar, PanelPosition::Top, 3);
+        for row in 0..3 {
+            let y = rect.y() + 6.0 + (row as f64 + 0.5) * TASK_STACK_ROW_H;
+            assert_eq!(
+                task_stack_row_at(rect, 3, Point::new(rect.center().x, y)),
+                Some(row)
+            );
+        }
+        assert_eq!(
+            task_stack_row_at(rect, 3, Point::new(rect.center().x, rect.bottom() + 20.0)),
             None
         );
     }
@@ -4440,15 +5388,17 @@ mod taskbar_tests {
                 maximized: false,
             },
         ];
-        let rects = task_rects(bar, &theme, &text, &tasks);
+        let clock = Rect::from_xywh(bar.center().x - 120.0, 6.0, 240.0, 28.0);
+        let rects = task_rects(bar, &theme, &text, &tasks, clock);
         assert_eq!(rects.len(), 2);
         assert!(rects[1].x() > rects[0].right());
+        assert!(rects[1].right() <= clock.x() - theme.spacing.lg + 0.01);
         assert_eq!(
-            task_at(bar, &theme, &text, &tasks, rects[1].center()),
+            task_at(bar, &theme, &text, &tasks, clock, rects[1].center()),
             Some(1)
         );
         assert_eq!(
-            task_at(bar, &theme, &text, &tasks, Point::new(2.0, 2.0)),
+            task_at(bar, &theme, &text, &tasks, clock, Point::new(2.0, 2.0)),
             None
         );
     }
@@ -4478,7 +5428,13 @@ fn task_label(task: &Task) -> String {
 ///
 /// Wcześniej nazwa była ucinana po liczbie znaków, ale przy szerokich literach
 /// (albo wąskiej pigułce) i tak wystawała poza przycisk taskbara.
-fn ellipsize(text: &str, max_w: f64, size: f64, weight: u16, engine: &TextEngine) -> String {
+pub(crate) fn ellipsize(
+    text: &str,
+    max_w: f64,
+    size: f64,
+    weight: u16,
+    engine: &TextEngine,
+) -> String {
     if max_w <= 0.0 || engine.measure(text, size, weight).width <= max_w {
         return text.to_owned();
     }
@@ -4536,10 +5492,17 @@ fn paint_task_icon(ctx: &mut PaintCtx, task: &Task, rect: Rect, color: Color) {
 
 /// Rysuje przycisk okna w taskbarze — **płasko**: bez wypełnienia i obwódki,
 /// aktywne okno ma tylko akcentową kreskę pod spodem, a tło pojawia się przy hoverze.
-fn paint_task_button(ctx: &mut PaintCtx, rect: Rect, task: &Task, icon_only: bool, hovered: bool) {
+fn paint_task_button(
+    ctx: &mut PaintCtx,
+    rect: Rect,
+    task: &Task,
+    group: &TaskGroup,
+    icon_only: bool,
+    hovered: bool,
+) {
     let t = *ctx.theme;
     let cap = t.typography.caption.size;
-    let fg = if task.active {
+    let fg = if group.active {
         t.colors.accent
     } else {
         t.colors.text
@@ -4548,7 +5511,7 @@ fn paint_task_button(ctx: &mut PaintCtx, rect: Rect, task: &Task, icon_only: boo
         ctx.scene
             .fill_rounded_rect(rect, t.radius.small, libluna_widgets::hover_fill(&t));
     }
-    if task.active {
+    if group.active {
         let underline = Rect::from_xywh(
             rect.x() + t.spacing.sm,
             rect.bottom() - 3.0,
@@ -4558,27 +5521,70 @@ fn paint_task_button(ctx: &mut PaintCtx, rect: Rect, task: &Task, icon_only: boo
         ctx.scene.fill_rounded_rect(underline, 1.0, t.colors.accent);
     }
     let isz = 20.0;
+
+    // Plakietka z liczbą okien w stacku.
+    let badge = (group.len() > 1).then(|| {
+        if icon_only {
+            Rect::from_xywh(rect.right() - 15.0, rect.y() + 2.0, 14.0, 13.0)
+        } else {
+            Rect::from_xywh(
+                rect.right() - t.spacing.sm - TASK_BADGE_W,
+                rect.center().y - 8.0,
+                TASK_BADGE_W,
+                16.0,
+            )
+        }
+    });
+
     if icon_only {
+        let shift = if badge.is_some() { 3.0 } else { 0.0 };
         let icon_rect = Rect::from_xywh(
-            rect.center().x - isz / 2.0,
+            rect.center().x - isz / 2.0 - shift,
             rect.center().y - isz / 2.0,
             isz,
             isz,
         );
         paint_task_icon(ctx, task, icon_rect, fg);
-        return;
+    } else {
+        let icon_rect = Rect::from_xywh(
+            rect.x() + t.spacing.sm,
+            rect.center().y - isz / 2.0,
+            isz,
+            isz,
+        );
+        paint_task_icon(ctx, task, icon_rect, fg);
+        let text_x = icon_rect.right() + t.spacing.sm;
+        let text_right = badge
+            .map(|b| b.x() - 4.0)
+            .unwrap_or(rect.right() - t.spacing.sm);
+        let avail = (text_right - text_x).max(0.0);
+        let label = ellipsize(&group.label, avail, cap, weight::MEDIUM, ctx.text);
+        ctx.label_left(text_x, rect.center().y, &label, cap, weight::MEDIUM, fg);
     }
-    let icon_rect = Rect::from_xywh(
-        rect.x() + t.spacing.sm,
-        rect.center().y - isz / 2.0,
-        isz,
-        isz,
-    );
-    paint_task_icon(ctx, task, icon_rect, fg);
-    let text_x = icon_rect.right() + t.spacing.sm;
-    let avail = (rect.right() - t.spacing.sm - text_x).max(0.0);
-    let label = ellipsize(&task_label(task), avail, cap, weight::MEDIUM, ctx.text);
-    ctx.label_left(text_x, rect.center().y, &label, cap, weight::MEDIUM, fg);
+
+    if let Some(badge) = badge {
+        ctx.scene.fill_rounded_rect(
+            badge,
+            badge.height() / 2.0,
+            if group.active {
+                t.colors.accent
+            } else {
+                t.colors.shade
+            },
+        );
+        ctx.label_center(
+            badge.center().x,
+            badge.center().y,
+            &group.len().to_string(),
+            (cap - 1.0).max(8.0),
+            weight::BOLD,
+            if group.active {
+                t.colors.accent_fg
+            } else {
+                t.colors.text
+            },
+        );
+    }
 }
 
 /// Rysuje panel górny w zadanym prostokącie.
@@ -4586,7 +5592,7 @@ pub fn paint_panel(panel: &PanelState, hover: &Hover, ctx: &mut PaintCtx, rect: 
     paint_panel_styled(panel, hover, ctx, rect, PanelLook::Luna);
 }
 
-/// Rysuje panel w wybranym wyglądzie (Luna = płaski, macOS = pływająca karta).
+/// Rysuje panel w wybranym wyglądzie (Luna = płaski, Floating = pływająca karta).
 pub fn paint_panel_styled(
     panel: &PanelState,
     hover: &Hover,
@@ -4596,14 +5602,14 @@ pub fn paint_panel_styled(
 ) {
     let t = ctx.theme;
     // Styl z pliku `.theme` może nadpisać wygląd wybrany w Ustawieniach.
-    let rounded = t.panel.round.unwrap_or(matches!(look, PanelLook::MacOs));
+    let rounded = t.panel.round.unwrap_or(matches!(look, PanelLook::Floating));
     let bar_bg = t.panel.color.unwrap_or(t.colors.headerbar_bg);
     let bar_bg = match t.panel.opacity {
         Some(opacity) => bar_bg.with_alpha(bar_bg.a * opacity.clamp(0.0, 1.0)),
         None => bar_bg,
     };
     if rounded {
-        // Miękki cień + zaokrąglona karta, jak pływający dock.
+        // Miękki cień + zaokrąglona karta, jak pływający pasek.
         ctx.scene.fill_rounded_rect(
             Rect::from_xywh(rect.x() + 2.0, rect.y() + 4.0, rect.width(), rect.height()),
             t.radius.medium,
@@ -4632,6 +5638,21 @@ pub fn paint_panel_styled(
         );
     }
     paint_panel_items(panel, hover, ctx, rect);
+}
+
+/// Okrągłe zdjęcie profilowe (skalowane „cover”, przycięte do koła).
+fn paint_avatar_image(ctx: &mut PaintCtx, rect: Rect, image: &Arc<ImageData>) {
+    let radius = rect.width().min(rect.height()) / 2.0;
+    ctx.scene
+        .fill_circle(rect.center(), radius, ctx.theme.colors.shade);
+    ctx.scene.push_clip_rounded(rect, radius);
+    let iw = image.width.max(1) as f64;
+    let ih = image.height.max(1) as f64;
+    let scale = (rect.width() / iw).max(rect.height() / ih);
+    let (w, h) = (iw * scale, ih * scale);
+    let dest = Rect::from_xywh(rect.center().x - w / 2.0, rect.center().y - h / 2.0, w, h);
+    ctx.scene.image(dest, image.clone());
+    ctx.scene.pop_clip();
 }
 
 fn paint_panel_items(panel: &PanelState, hover: &Hover, ctx: &mut PaintCtx, rect: Rect) {
@@ -4666,20 +5687,30 @@ fn paint_panel_items(panel: &PanelState, hover: &Hover, ctx: &mut PaintCtx, rect
     ctx.scene
         .fill_rect(Rect::from_xywh(x, cy - 8.0, 1.0, 16.0), t.colors.border);
     x += t.spacing.md;
+    // ── Środek: zegar + data ──
+    // Liczymy go **przed** taskbarem: przyciski okien muszą się zatrzymać przed datą.
+    let clock_r = clock_rect(rect, t, ctx.text, panel);
     // Taskbar: przyciski okien; przy braku okien — tytuł (podglądy headless).
     if panel.tasks.is_empty() {
-        let max = (clock_rect(rect, t, ctx.text, panel).x() - t.spacing.md - x).max(0.0);
+        let max = (clock_r.x() - t.spacing.md - x).max(0.0);
         let title = ellipsize(&panel.title, max, body, weight::NORMAL, ctx.text);
         ctx.label_left(x, cy, &title, body, weight::NORMAL, t.colors.dim_text);
     } else {
-        let (rects, icon_only) = task_layout(rect, t, ctx.text, &panel.tasks);
-        for (r, task) in rects.iter().zip(panel.tasks.iter()) {
-            paint_task_button(ctx, *r, task, icon_only, hover.is_hovered(*r));
+        let groups = task_groups(&panel.tasks);
+        let (rects, icon_only) = task_group_layout(rect, t, ctx.text, &groups, clock_r);
+        for (r, group) in rects.iter().zip(groups.iter()) {
+            paint_task_button(
+                ctx,
+                *r,
+                &panel.tasks[group.primary],
+                group,
+                icon_only,
+                hover.is_hovered(*r),
+            );
         }
     }
 
     // ── Środek: zegar + data ──
-    let clock_r = clock_rect(rect, t, ctx.text, panel);
     if hover.is_hovered(clock_r) {
         ctx.scene
             .fill_rounded_rect(clock_r, t.radius.small, libluna_widgets::hover_fill(t));
@@ -4741,7 +5772,7 @@ fn paint_panel_items(panel: &PanelState, hover: &Hover, ctx: &mut PaintCtx, rect
         ctx.scene.fill_rounded_rect(*dot, dot.height() / 2.0, color);
     }
 
-    // Wskaźniki — bez pigułek; aktywne mają akcent, hover lekkie tło.
+    // Wskaźniki — bez pigułek; aktywne mają delikatny akcent, hover lekkie tło.
     for (kind, r) in IndicatorKind::ALL.iter().zip(indicator_rects(rect, t)) {
         let active = panel.active_indicator == Some(*kind);
         let hovered = hover.is_hovered_within(r, 2.0);
@@ -4750,7 +5781,7 @@ fn paint_panel_items(panel: &PanelState, hover: &Hover, ctx: &mut PaintCtx, rect
                 r,
                 t.radius.small,
                 if active {
-                    t.colors.shade
+                    t.colors.accent.scale_alpha(0.12)
                 } else {
                     libluna_widgets::hover_fill(t)
                 },
@@ -4770,35 +5801,43 @@ fn paint_panel_items(panel: &PanelState, hover: &Hover, ctx: &mut PaintCtx, rect
                 fg,
             );
         } else {
-            // Awatar użytkownika: okrąg z inicjałem; aktywny — akcent.
-            let avatar = Rect::from_xywh(r.center().x - 10.0, r.center().y - 10.0, 20.0, 20.0);
-            ctx.scene.fill_rounded_rect(
-                avatar,
-                10.0,
+            // Awatar użytkownika: zdjęcie albo okrąg z inicjałem; aktywny — akcent.
+            let avatar = Rect::from_xywh(r.center().x - 10.0, r.center().y - 9.0, 18.0, 18.0);
+            if let Some(image) = &panel.avatar {
+                paint_avatar_image(ctx, avatar, image);
                 if active {
-                    t.colors.accent
-                } else {
-                    t.colors.shade
-                },
-            );
-            let initial = panel
-                .user
-                .chars()
-                .next()
-                .map(|c| c.to_uppercase().to_string())
-                .unwrap_or_else(|| "?".to_owned());
-            ctx.label_center(
-                avatar.center().x,
-                avatar.center().y,
-                &initial,
-                t.typography.caption.size,
-                weight::BOLD,
-                if active {
-                    t.colors.accent_fg
-                } else {
-                    t.colors.text
-                },
-            );
+                    ctx.scene
+                        .stroke_rounded_rect(avatar, 9.0, 1.5, t.colors.accent);
+                }
+            } else {
+                ctx.scene.fill_rounded_rect(
+                    avatar,
+                    9.0,
+                    if active {
+                        t.colors.accent
+                    } else {
+                        t.colors.shade
+                    },
+                );
+                let initial = panel
+                    .user
+                    .chars()
+                    .next()
+                    .map(|c| c.to_uppercase().to_string())
+                    .unwrap_or_else(|| "?".to_owned());
+                ctx.label_center(
+                    avatar.center().x,
+                    avatar.center().y,
+                    &initial,
+                    t.typography.caption.size,
+                    weight::BOLD,
+                    if active {
+                        t.colors.accent_fg
+                    } else {
+                        t.colors.text
+                    },
+                );
+            }
         }
         if *kind == IndicatorKind::Notifications && panel.unseen > 0 {
             let dot = Rect::from_xywh(r.right() - 9.0, r.y() + 3.0, 6.0, 6.0);
@@ -5195,11 +6234,11 @@ fn paint_security_button(
 /// Rozmieszczenie elementów launchera.
 #[derive(Debug, Clone)]
 pub struct LauncherRects {
-    /// Boczny pasek z kategoriami (po lewej).
+    /// Górny pasek: marka „Luna”, przełącznik widoków i zasilanie.
     pub sidebar: Rect,
-    /// Pozycje kategorii w kolejności [`LauncherCategory::ALL`].
+    /// Poziomy dock kategorii (kolejność [`LauncherCategory::ALL`]).
     pub categories: [(LauncherCategory, Rect); 10],
-    /// Przyciski zasilania na dole paska: „Wyłącz” i „Wyloguj”.
+    /// Przyciski zasilania w górnym pasku: „Wyłącz” i „Wyloguj”.
     pub power: [Rect; 2],
     pub header: Rect,
     pub search: Rect,
@@ -5211,102 +6250,98 @@ pub struct LauncherRects {
     pub views: [Rect; 3],
     /// Obszar na zawartość (lista/siatka/karuzela).
     pub content: Rect,
+    /// Pas u dołu: podpowiedzi klawiatury albo wskaźnik karuzeli.
+    pub footer: Rect,
 }
 
-/// Szerokość bocznego paska kategorii.
-pub const LAUNCHER_SIDEBAR_W: f64 = 196.0;
-/// Wysokość pozycji kategorii.
-const SIDEBAR_ROW_H: f64 = 34.0;
-/// Odstęp między pozycjami paska.
-const SIDEBAR_ROW_GAP: f64 = 2.0;
-
 /// Liczy rozmieszczenie launchera w obszarze `area`.
-pub fn launcher_rects(area: Rect, theme: &Theme, _text: &TextEngine) -> LauncherRects {
-    let pad = theme.spacing.lg;
+pub fn launcher_rects(
+    area: Rect,
+    theme: &Theme,
+    text: &TextEngine,
+    chips: &[LauncherCategory],
+) -> LauncherRects {
+    let pad = 14.0;
+    let inner_x = area.x() + pad;
+    let inner_w = (area.width() - 2.0 * pad).max(0.0);
 
-    // Boczny pasek kategorii — pełna wysokość karty, power na dole.
-    let sidebar = Rect::from_xywh(
-        area.x() + pad,
-        area.y() + pad,
-        LAUNCHER_SIDEBAR_W,
-        (area.height() - 2.0 * pad).max(0.0),
-    );
+    // ── Pole wyszukiwania na górze karty (styl spotlight).
+    let search = launcher_search_rect(area);
+    let search_clear = launcher_search_clear_rect(area);
+
+    // ── Chipy kategorii: zawijany poziomy pasek.
+    let chip_h = 34.0;
+    let chip_gap = 8.0;
     let mut categories = [(LauncherCategory::All, Rect::ZERO); 10];
-    let rows_y = sidebar.y() + 6.0;
-    for (i, category) in LauncherCategory::ALL.iter().enumerate() {
-        categories[i] = (
-            *category,
-            Rect::from_xywh(
-                sidebar.x() + 6.0,
-                rows_y + i as f64 * (SIDEBAR_ROW_H + SIDEBAR_ROW_GAP),
-                (sidebar.width() - 12.0).max(0.0),
-                SIDEBAR_ROW_H,
-            ),
-        );
+    let mut x = inner_x;
+    let mut y = search.bottom() + 10.0;
+    let cap = theme.typography.caption.size;
+    let right = area.right() - pad;
+    for category in chips {
+        let label = category.label();
+        let width = (text.measure(&label, cap, weight::MEDIUM).width + 46.0).max(92.0);
+        if x + width > right && x > inner_x {
+            x = inner_x;
+            y += chip_h + chip_gap;
+        }
+        if let Some(index) = LauncherCategory::ALL
+            .iter()
+            .position(|candidate| candidate == category)
+        {
+            categories[index] = (*category, Rect::from_xywh(x, y, width, chip_h));
+        }
+        x += width + chip_gap;
     }
-    let power_h = 34.0;
-    let power_gap = 6.0;
-    let power_y = sidebar.bottom() - 6.0 - power_h * 2.0 - power_gap;
-    let power = [
-        Rect::from_xywh(
-            sidebar.x() + 6.0,
-            power_y,
-            (sidebar.width() - 12.0).max(0.0),
-            power_h,
-        ),
-        Rect::from_xywh(
-            sidebar.x() + 6.0,
-            power_y + power_h + power_gap,
-            (sidebar.width() - 12.0).max(0.0),
-            power_h,
-        ),
-    ];
+    let chips_bottom = y + chip_h;
 
-    // Główna kolumna (nagłówek, wyszukiwanie, zawartość) na prawo od paska.
-    let main_x = sidebar.right() + pad;
-    let main_w = (area.right() - pad - main_x).max(0.0);
-    let header_h = 30.0;
-    let header = Rect::from_xywh(main_x, area.y() + pad, main_w, header_h);
-
-    // Przełącznik widoku po prawej nagłówka — same ikony (lista/siatka/karuzela).
-    let gap = theme.spacing.xs;
-    let button = 26.0;
-    let total = button * 3.0 + gap * 2.0;
-    let mut views = [Rect::ZERO; 3];
-    let mut x = header.right() - total;
-    for rect in views.iter_mut() {
-        *rect = Rect::from_xywh(x, header.y() + (header_h - button) / 2.0, button, button);
-        x += button + gap;
-    }
-    let switcher = Rect::from_xywh(header.right() - total, header.y(), total, button);
-
-    let search = Rect::from_xywh(main_x, header.bottom() + theme.spacing.sm, main_w, 32.0);
-    let clear_sz = 20.0;
-    let search_clear = Rect::from_xywh(
-        search.right() - theme.spacing.sm - clear_sz,
-        search.center().y - clear_sz / 2.0,
-        clear_sz,
-        clear_sz,
-    );
-    let content_y = search.bottom() + theme.spacing.lg;
+    let footer = Rect::from_xywh(inner_x, area.bottom() - pad - 28.0, inner_w, 28.0);
+    let content_y = chips_bottom + 8.0;
     let content = Rect::from_xywh(
-        main_x,
+        inner_x,
         content_y,
-        main_w,
-        (area.bottom() - pad - content_y).max(0.0),
+        inner_w,
+        (footer.y() - 6.0 - content_y).max(0.0),
     );
 
     LauncherRects {
-        sidebar,
+        sidebar: Rect::ZERO,
         categories,
-        power,
-        header,
+        power: [Rect::ZERO; 2],
+        header: Rect::ZERO,
         search,
         search_clear,
-        switcher,
-        views,
+        switcher: Rect::ZERO,
+        views: [Rect::ZERO; 3],
         content,
+        footer,
     }
+}
+
+/// Pole wyszukiwania wewnątrz karty launchera.
+///
+/// The launcher card's search field (independent of the chip layout).
+pub fn launcher_search_rect(area: Rect) -> Rect {
+    let pad = 14.0;
+    Rect::from_xywh(
+        area.x() + pad,
+        area.y() + pad,
+        (area.width() - 2.0 * pad).max(0.0),
+        46.0,
+    )
+}
+
+/// Przycisk czyszczenia frazy wewnątrz pola wyszukiwania.
+///
+/// The clear button inside the search field.
+fn launcher_search_clear_rect(area: Rect) -> Rect {
+    let search = launcher_search_rect(area);
+    let size = 26.0;
+    Rect::from_xywh(
+        search.right() - 10.0 - size,
+        search.center().y - size / 2.0,
+        size,
+        size,
+    )
 }
 
 /// Trafienie w boczny pasek launchera.
@@ -5325,9 +6360,10 @@ pub fn launcher_sidebar_at(
     area: Rect,
     theme: &Theme,
     text: &TextEngine,
+    chips: &[LauncherCategory],
     p: Point,
 ) -> Option<LauncherSidebarHit> {
-    let r = launcher_rects(area, theme, text);
+    let r = launcher_rects(area, theme, text, chips);
     if let Some((category, _)) = r
         .categories
         .iter()
@@ -5350,9 +6386,10 @@ pub fn launcher_view_at(
     area: Rect,
     theme: &Theme,
     text: &TextEngine,
+    chips: &[LauncherCategory],
     p: Point,
 ) -> Option<LauncherView> {
-    let r = launcher_rects(area, theme, text);
+    let r = launcher_rects(area, theme, text, chips);
     r.views
         .iter()
         .position(|v| v.contains(p))
@@ -5363,8 +6400,121 @@ pub fn launcher_view_at(
 ///
 /// Wołający sprawdza dodatkowo, czy fraza nie jest pusta — przycisku nie ma,
 /// gdy nie ma czego czyścić.
-pub fn launcher_search_clear_at(area: Rect, theme: &Theme, text: &TextEngine, p: Point) -> bool {
-    launcher_rects(area, theme, text).search_clear.contains(p)
+pub fn launcher_search_clear_at(area: Rect, p: Point) -> bool {
+    launcher_search_clear_rect(area).contains(p)
+}
+
+// ── Geometria spotlightowej listy wyników ──
+
+/// Height of a normal result row.
+const ENTRY_ROW_H: f64 = 56.0;
+/// Height of a section header.
+const ENTRY_SECTION_H: f64 = 28.0;
+/// Vertical gap after a row.
+const ENTRY_GAP: f64 = 4.0;
+/// Smaller gap after a section header.
+const ENTRY_SECTION_GAP: f64 = 2.0;
+
+fn entry_height(entry: &LauncherEntry) -> f64 {
+    match entry {
+        LauncherEntry::Section(_) => ENTRY_SECTION_H,
+        _ => ENTRY_ROW_H,
+    }
+}
+
+fn entry_gap(entry: &LauncherEntry) -> f64 {
+    match entry {
+        LauncherEntry::Section(_) => ENTRY_SECTION_GAP,
+        _ => ENTRY_GAP,
+    }
+}
+
+/// Total height of all rows including gaps.
+fn entries_height(entries: &[LauncherEntry]) -> f64 {
+    let mut total = 0.0;
+    for (index, entry) in entries.iter().enumerate() {
+        total += entry_height(entry);
+        if index + 1 < entries.len() {
+            total += entry_gap(entry);
+        }
+    }
+    total
+}
+
+/// Top of row `index` relative to the content origin (before scrolling).
+fn entry_top(entries: &[LauncherEntry], index: usize) -> f64 {
+    let mut y = 0.0;
+    for (current, entry) in entries.iter().enumerate() {
+        if current == index {
+            return y;
+        }
+        y += entry_height(entry) + entry_gap(entry);
+    }
+    y
+}
+
+/// Obszar wyników (pod dynamicznymi chipami kategorii).
+///
+/// The results area below the dynamic category chips.
+fn launcher_content(
+    apps: &[App],
+    launcher: &Launcher,
+    area: Rect,
+    theme: &Theme,
+    text: &TextEngine,
+) -> Rect {
+    let chips = launcher.chips(apps);
+    launcher_rects(area, theme, text, &chips).content
+}
+
+/// Result row under `p` (sections are not selectable).
+///
+/// Wiersz wyniku pod `p` (nagłówków sekcji nie da się zaznaczyć).
+pub fn launcher_entry_at(
+    apps: &[App],
+    launcher: &Launcher,
+    area: Rect,
+    theme: &Theme,
+    text: &TextEngine,
+    p: Point,
+) -> Option<usize> {
+    let entries = launcher.entries(apps);
+    let content = launcher_content(apps, launcher, area, theme, text);
+    if !content.contains(p) {
+        return None;
+    }
+    let mut y = content.y() - launcher.scroll;
+    for (index, entry) in entries.iter().enumerate() {
+        let rect = Rect::from_xywh(content.x(), y, content.width(), entry_height(entry));
+        if entry.is_selectable() && rect.contains(p) {
+            return Some(index);
+        }
+        y += entry_height(entry) + entry_gap(entry);
+    }
+    None
+}
+
+/// Screen rect of result row `index` (for the app context menu anchor).
+///
+/// Prostokąt wiersza wyniku `index` (kotwica menu kontekstowego aplikacji).
+pub fn launcher_entry_rect(
+    apps: &[App],
+    launcher: &Launcher,
+    area: Rect,
+    theme: &Theme,
+    text: &TextEngine,
+    index: usize,
+) -> Option<Rect> {
+    let entries = launcher.entries(apps);
+    entries.get(index)?;
+    let content = launcher_content(apps, launcher, area, theme, text);
+    let top = entry_top(&entries, index);
+    Some(Rect::from_xywh(
+        content.x(),
+        content.y() + top - launcher.scroll,
+        content.width(),
+        entry_height(&entries[index]),
+    ))
 }
 
 /// Indeks aplikacji pod punktem `p` (wg aktualnego widoku).
@@ -5377,7 +6527,7 @@ pub fn launcher_app_at(
     p: Point,
 ) -> Option<usize> {
     let filtered = launcher.visible_apps(apps);
-    let content = launcher_rects(area, theme, text).content;
+    let content = launcher_content(apps, launcher, area, theme, text);
     let sy = launcher.scroll;
     let filtered_idx = match launcher.view {
         LauncherView::Grid => (0..filtered.len()).find(|&i| {
@@ -5411,7 +6561,7 @@ pub fn launcher_app_rect(
     let target = apps.get(index)?;
     let filtered = launcher.visible_apps(apps);
     let pos = filtered.iter().position(|app| std::ptr::eq(*app, target))?;
-    let content = launcher_rects(area, theme, text).content;
+    let content = launcher_content(apps, launcher, area, theme, text);
     let sy = launcher.scroll;
     let tile = match launcher.view {
         LauncherView::Grid => grid_tile(content, pos),
@@ -5468,19 +6618,9 @@ pub fn launcher_scroll_max(
     theme: &Theme,
     text: &TextEngine,
 ) -> f64 {
-    let filtered_len = launcher.visible_apps(apps).len();
-    let content = launcher_rects(area, theme, text).content;
-    let gap_list = 8.0;
-    let gap_grid = 12.0;
-    let total = match launcher.view {
-        LauncherView::List => (filtered_len as f64) * (LIST_ROW_H + gap_list) - gap_list,
-        LauncherView::Grid => {
-            let rows = filtered_len.div_ceil(GRID_COLS) as f64;
-            rows * (GRID_CELL_H + gap_grid) - gap_grid
-        }
-        LauncherView::Carousel => 0.0,
-    };
-    (total - content.height()).max(0.0)
+    let entries = launcher.entries(apps);
+    let content = launcher_content(apps, launcher, area, theme, text);
+    (entries_height(&entries) - content.height()).max(0.0)
 }
 
 /// Dopasowuje przewinięcie tak, aby zaznaczona pozycja była widoczna.
@@ -5491,221 +6631,82 @@ pub fn ensure_selection_visible(
     theme: &Theme,
     text: &TextEngine,
 ) {
-    let filtered_len = launcher.visible_apps(apps).len();
-    ensure_selection_visible_count(filtered_len, launcher, area, theme, text);
-}
-
-/// Dopasowuje przewinięcie dla zadanej liczby pozycji.
-pub fn ensure_selection_visible_count(
-    count: usize,
-    launcher: &mut Launcher,
-    area: Rect,
-    theme: &Theme,
-    text: &TextEngine,
-) {
-    let Some(i) = launcher.selected else {
+    let entries = launcher.entries(apps);
+    let Some(index) = launcher.selected_entry_index(&entries) else {
         return;
     };
-    if i >= count {
-        return;
-    }
-    let content = launcher_rects(area, theme, text).content;
-    let (top, bottom) = match launcher.view {
-        LauncherView::Grid => {
-            let t = grid_tile(content, i);
-            (t.y() - content.y(), t.bottom() - content.y())
-        }
-        LauncherView::List => {
-            let t = list_row(content, i);
-            (t.y() - content.y(), t.bottom() - content.y())
-        }
-        LauncherView::Carousel => return,
-    };
+    let content = launcher_content(apps, launcher, area, theme, text);
+    let top = entry_top(&entries, index);
+    let bottom = top + entry_height(&entries[index]);
     let view_h = content.height();
     if top < launcher.scroll {
         launcher.scroll = top;
     } else if bottom > launcher.scroll + view_h {
         launcher.scroll = bottom - view_h;
     }
-    let max = launcher_scroll_max_count(count, launcher, area, theme, text);
+    let max = launcher_scroll_max(apps, launcher, area, theme, text);
     launcher.scroll = launcher.scroll.clamp(0.0, max);
 }
 
-/// Liczy maksymalne przewinięcie na podstawie liczby pozycji.
-pub fn launcher_scroll_max_count(
-    count: usize,
-    launcher: &Launcher,
-    area: Rect,
-    theme: &Theme,
-    text: &TextEngine,
-) -> f64 {
-    let content = launcher_rects(area, theme, text).content;
-    let gap_list = 8.0;
-    let gap_grid = 12.0;
-    let total = match launcher.view {
-        LauncherView::List => (count as f64) * (LIST_ROW_H + gap_list) - gap_list,
-        LauncherView::Grid => {
-            let rows = count.div_ceil(GRID_COLS) as f64;
-            rows * (GRID_CELL_H + gap_grid) - gap_grid
-        }
-        LauncherView::Carousel => 0.0,
-    };
-    (total - content.height()).max(0.0)
-}
-
-/// Rysuje launcher w zadanym prostokącie.
-/// Rysuje boczny pasek launchera: kategorie i akcje zasilania.
-///
-/// Tło jest **w pełni kryjące** (`sidebar_bg`) — launcher nie
-/// prześwituje przez pulpit, w przeciwieństwie do „szklanych” dashboardów.
-fn paint_launcher_sidebar(
-    ctx: &mut PaintCtx,
-    launcher: &Launcher,
-    r: &LauncherRects,
-    hover: &Hover,
-) {
+/// Górny pasek launchera: marka „Luna”, przełącznik widoków i zasilanie.
+fn paint_launcher_brand(ctx: &mut PaintCtx, launcher: &Launcher, r: &LauncherRects, hover: &Hover) {
     let t = *ctx.theme;
+    let cy = r.sidebar.center().y;
+
+    // Znak „Luna” — księżyc w akcentowym kręgu i wordmark.
+    let moon = Rect::from_xywh(r.sidebar.x() + 2.0, cy - 16.0, 32.0, 32.0);
     ctx.scene
-        .fill_rounded_rect(r.sidebar, t.radius.medium, t.colors.sidebar_bg);
-
-    let icon_sz = 18.0;
-    for (category, rect) in &r.categories {
-        let active = launcher.category == *category;
-        let hovered = hover.is_hovered(*rect);
-        let fg = if active {
-            t.colors.accent_fg
-        } else {
-            t.colors.text
-        };
-        if active {
-            ctx.scene
-                .fill_rounded_rect(*rect, t.radius.small, t.colors.accent);
-        } else if hovered {
-            ctx.scene
-                .fill_rounded_rect(*rect, t.radius.small, libluna_widgets::hover_fill(&t));
-        }
-        let icon = Rect::from_xywh(
-            rect.x() + t.spacing.sm,
-            rect.center().y - icon_sz / 2.0,
-            icon_sz,
-            icon_sz,
-        );
-        panel_icon(ctx, category.icon(), icon, fg);
-        ctx.label_left(
-            icon.right() + t.spacing.sm,
-            rect.center().y,
-            &category.label(),
-            t.typography.body.size,
-            if active { weight::BOLD } else { weight::NORMAL },
-            fg,
-        );
-    }
-
-    // Linia rozdzielająca i akcje zasilania na dole paska.
-    let sep = Rect::from_xywh(
-        r.sidebar.x() + t.spacing.sm,
-        r.power[0].y() - t.spacing.md / 2.0,
-        (r.sidebar.width() - 2.0 * t.spacing.sm).max(0.0),
-        1.0,
+        .fill_circle(moon.center(), 16.0, t.colors.accent.scale_alpha(0.16));
+    panel_icon(
+        ctx,
+        IconName::Moon,
+        Rect::from_xywh(moon.x() + 7.0, moon.y() + 7.0, 18.0, 18.0),
+        t.colors.accent,
     );
-    ctx.scene.fill_rect(sep, t.colors.border);
-
-    for (rect, label, icon) in [
-        (r.power[0], tr("Power off"), IconName::Power),
-        (r.power[1], tr("Log out"), IconName::User),
-    ] {
-        ctx.scene.fill_rounded_rect(
-            rect,
-            t.radius.small,
-            if hover.is_hovered(rect) {
-                libluna_widgets::hover_fill(&t)
-            } else {
-                t.colors.card_bg
-            },
-        );
-        ctx.scene
-            .stroke_rounded_rect(rect, t.radius.small, 1.0, t.colors.border);
-        let icon_rect = Rect::from_xywh(
-            rect.x() + t.spacing.sm,
-            rect.center().y - icon_sz / 2.0,
-            icon_sz,
-            icon_sz,
-        );
-        panel_icon(ctx, icon, icon_rect, t.colors.text);
-        ctx.label_left(
-            icon_rect.right() + t.spacing.sm,
-            rect.center().y,
-            &label,
-            t.typography.body.size,
-            weight::NORMAL,
-            t.colors.text,
-        );
-    }
-}
-
-pub fn paint_launcher(
-    apps: &[App],
-    launcher: &Launcher,
-    hover: &Hover,
-    icon_theme: IconTheme,
-    ctx: &mut PaintCtx,
-    area: Rect,
-) {
-    let t = *ctx.theme;
-    let r = launcher_rects(area, &t, ctx.text);
-
-    ctx.scene
-        .fill_rounded_rect(area, t.radius.large, t.colors.card_bg);
-    ctx.scene
-        .stroke_rounded_rect(area, t.radius.large, 1.0, t.colors.border);
-
-    paint_launcher_sidebar(ctx, launcher, &r, hover);
-
-    let title = tr("Applications");
     ctx.label_left(
-        r.header.x(),
-        r.header.center().y,
-        &title,
-        t.typography.heading.size,
+        moon.right() + 10.0,
+        cy - 6.0,
+        "Luna",
+        t.typography.body.size + 2.0,
         weight::BOLD,
         t.colors.text,
     );
+    ctx.label_left(
+        moon.right() + 10.0,
+        cy + 12.0,
+        &tr("Applications"),
+        t.typography.caption.size,
+        weight::NORMAL,
+        t.colors.dim_text,
+    );
 
-    // Podpowiedź obok tytułu: jak przypinać aplikacje (PPM). Nie wchodzi pod przełącznik.
-    let hint_x =
-        r.header.x() + ctx.measure(&title, t.typography.heading.size, weight::BOLD) + t.spacing.lg;
-    let hint_max = r.switcher.x() - t.spacing.sm - hint_x;
-    if hint_max > 40.0 {
-        let hint = ellipsize(
-            &tr("Right-click for options"),
-            hint_max,
-            t.typography.caption.size,
-            weight::NORMAL,
-            ctx.text,
-        );
-        ctx.label_left(
-            hint_x,
-            r.header.center().y,
-            &hint,
-            t.typography.caption.size,
-            weight::NORMAL,
-            t.colors.dim_text,
-        );
-    }
-
-    // Przełącznik widoku — same ikony.
+    // Pigułkowy przełącznik widoków.
+    let track = Rect::from_xywh(
+        r.views[0].x() - 3.0,
+        r.views[0].y() - 2.0,
+        r.views[2].right() - r.views[0].x() + 6.0,
+        r.views[0].height() + 4.0,
+    );
+    ctx.scene
+        .fill_rounded_rect(track, track.height() / 2.0, t.colors.view_bg);
+    ctx.scene.stroke_rounded_rect(
+        track,
+        track.height() / 2.0,
+        1.0,
+        t.colors.border.scale_alpha(0.55),
+    );
     for (i, view) in LauncherView::ALL.iter().enumerate() {
         let rect = r.views[i];
         let active = *view == launcher.view;
         let hovered = hover.is_hovered(rect);
+        let radius = rect.height() / 2.0;
         if active {
-            ctx.scene
-                .fill_rounded_rect(rect, t.radius.small, t.colors.accent);
+            ctx.scene.fill_rounded_rect(rect, radius, t.colors.accent);
         } else if hovered {
             ctx.scene
-                .fill_rounded_rect(rect, t.radius.small, libluna_widgets::hover_fill(&t));
+                .fill_rounded_rect(rect, radius, libluna_widgets::hover_fill(&t));
         }
-        let isz = 16.0;
+        let isz = 15.0;
         panel_icon(
             ctx,
             view.icon(),
@@ -5723,20 +6724,780 @@ pub fn paint_launcher(
         );
     }
 
-    // Pole wyszukiwania z aktywnym tekstem i kursorem
-    ctx.scene
-        .fill_rounded_rect(r.search, t.radius.medium, t.colors.view_bg);
-    ctx.scene
-        .stroke_rounded_rect(r.search, t.radius.medium, 1.0, t.colors.border);
+    // Zasilanie: dwie okrągłe ikony po prawej.
+    for (rect, icon) in [(r.power[0], IconName::Power), (r.power[1], IconName::User)] {
+        if hover.is_hovered(rect) {
+            ctx.scene.fill_circle(
+                rect.center(),
+                rect.width() / 2.0,
+                libluna_widgets::hover_fill(&t),
+            );
+        }
+        let isz = 15.0;
+        panel_icon(
+            ctx,
+            icon,
+            Rect::from_xywh(
+                rect.center().x - isz / 2.0,
+                rect.center().y - isz / 2.0,
+                isz,
+                isz,
+            ),
+            t.colors.text,
+        );
+    }
+}
 
-    let s_icon_sz = 16.0;
+/// Poziomy dock kategorii — tokeny z ikoną, nazwą i licznikiem.
+fn paint_launcher_categories(
+    ctx: &mut PaintCtx,
+    apps: &[App],
+    launcher: &Launcher,
+    r: &LauncherRects,
+    hover: &Hover,
+) {
+    let t = *ctx.theme;
+    let filtered = launcher.filter_apps(apps);
+    let cap = t.typography.caption.size;
+    let count_sz = (cap - 1.0).max(8.0);
+    for (category, rect) in &r.categories {
+        let active = launcher.category == *category;
+        let hovered = hover.is_hovered(*rect);
+        let fg = if active {
+            t.colors.accent_fg
+        } else {
+            t.colors.text
+        };
+        let bg = if active {
+            t.colors.accent
+        } else if hovered {
+            libluna_widgets::hover_fill(&t)
+        } else {
+            t.colors.view_bg.scale_alpha(0.62)
+        };
+        ctx.scene.fill_rounded_rect(*rect, 12.0, bg);
+        ctx.scene.stroke_rounded_rect(
+            *rect,
+            12.0,
+            1.0,
+            if active {
+                t.colors.accent
+            } else {
+                t.colors.border.scale_alpha(0.35)
+            },
+        );
+
+        let icon_sz = 17.0;
+        panel_icon(
+            ctx,
+            category.icon(),
+            Rect::from_xywh(
+                rect.center().x - icon_sz / 2.0,
+                rect.y() + 7.0,
+                icon_sz,
+                icon_sz,
+            ),
+            fg,
+        );
+
+        let count = match category {
+            LauncherCategory::All => filtered.len(),
+            LauncherCategory::Favorites => {
+                filtered.iter().filter(|a| launcher.is_pinned(a)).count()
+            }
+            c => filtered.iter().filter(|a| c.matches(a)).count(),
+        };
+        if count > 0 {
+            ctx.label_right(
+                rect.right() - 7.0,
+                rect.y() + 12.0,
+                &count.to_string(),
+                count_sz,
+                weight::MEDIUM,
+                if active {
+                    t.colors.accent_fg.scale_alpha(0.85)
+                } else {
+                    t.colors.dim_text.scale_alpha(0.8)
+                },
+            );
+        }
+
+        let label = ellipsize(
+            &category.label(),
+            rect.width() - 8.0,
+            cap,
+            if active { weight::BOLD } else { weight::NORMAL },
+            ctx.text,
+        );
+        ctx.label_center(
+            rect.center().x,
+            rect.bottom() - 8.0,
+            &label,
+            cap,
+            if active { weight::BOLD } else { weight::NORMAL },
+            fg,
+        );
+    }
+}
+
+/// Spotlight launcher: search field, category chips, result sections and footer.
+///
+/// Launcher w stylu spotlight: pole wyszukiwania, chipy kategorii, sekcje
+/// wyników i stopka.
+pub fn paint_launcher(
+    apps: &[App],
+    launcher: &Launcher,
+    hover: &Hover,
+    icon_theme: IconTheme,
+    ctx: &mut PaintCtx,
+    area: Rect,
+) {
+    let t = *ctx.theme;
+    let chips = launcher.chips(apps);
+    let r = launcher_rects(area, &t, ctx.text, &chips);
+
+    ctx.scene
+        .fill_rounded_rect(area, t.radius.large, t.colors.card_bg);
+    // Launcher jest celowo płaski: ta sama powierzchnia i obwódka co w
+    // pozostałych elementach libLuny, bez szkła, poświat i dekoracyjnych tekstur.
+    ctx.scene
+        .stroke_rounded_rect(area, t.radius.large, 1.0, t.colors.border);
+
+    paint_launcher_search(ctx, launcher, &r, hover);
+
+    // ── Chipy kategorii ──
+    let cap = t.typography.caption.size;
+    for (category, rect) in &r.categories {
+        if rect.width() <= 0.0 {
+            continue;
+        }
+        let active = launcher.category == *category;
+        let hovered = hover.is_hovered(*rect);
+        let fill = if active {
+            t.colors.accent.scale_alpha(0.12)
+        } else if hovered {
+            libluna_widgets::hover_fill(&t)
+        } else {
+            t.colors.view_bg
+        };
+        let border = if active {
+            t.colors.accent
+        } else {
+            t.colors.border
+        };
+        let radius = rect.height() / 2.0;
+        ctx.scene.fill_rounded_rect(*rect, radius, fill);
+        ctx.scene.stroke_rounded_rect(*rect, radius, 1.0, border);
+        let icon = Rect::from_xywh(rect.x() + 10.0, rect.center().y - 8.0, 16.0, 16.0);
+        panel_icon(
+            ctx,
+            category.icon(),
+            icon,
+            if active {
+                t.colors.accent
+            } else {
+                t.colors.text
+            },
+        );
+        let label = ellipsize(
+            &category.label(),
+            (rect.width() - 38.0).max(0.0),
+            cap,
+            weight::MEDIUM,
+            ctx.text,
+        );
+        ctx.label_left(
+            icon.right() + 6.0,
+            rect.center().y,
+            &label,
+            cap,
+            weight::MEDIUM,
+            if active {
+                t.colors.accent
+            } else {
+                t.colors.text
+            },
+        );
+    }
+
+    // ── Wyniki ──
+    let entries = launcher.entries(apps);
+    let selected = launcher.selected_entry_index(&entries);
+    ctx.scene.push_clip(r.content);
+    if entries.is_empty() {
+        let c = r.content.center();
+        ctx.scene.fill_circle(
+            Point::new(c.x, c.y - 20.0),
+            30.0,
+            t.colors.accent.scale_alpha(0.10),
+        );
+        panel_icon(
+            ctx,
+            IconName::Search,
+            Rect::from_xywh(c.x - 14.0, c.y - 34.0, 28.0, 28.0),
+            t.colors.accent.scale_alpha(0.85),
+        );
+        ctx.label_center(
+            c.x,
+            c.y + 24.0,
+            &tr("No results"),
+            t.typography.body.size,
+            weight::MEDIUM,
+            t.colors.dim_text,
+        );
+    } else {
+        let mut y = r.content.y() - launcher.scroll;
+        for (index, entry) in entries.iter().enumerate() {
+            let height = entry_height(entry);
+            let rect = Rect::from_xywh(r.content.x(), y, r.content.width(), height);
+            if rect.bottom() >= r.content.y() && rect.y() <= r.content.bottom() {
+                match entry {
+                    LauncherEntry::Section(label) => paint_launcher_section(ctx, rect, label),
+                    _ => paint_launcher_entry(
+                        ctx,
+                        rect,
+                        entry,
+                        apps,
+                        selected == Some(index),
+                        launcher.hover == Some(index),
+                        icon_theme,
+                    ),
+                }
+            }
+            y += height + entry_gap(entry);
+        }
+    }
+    ctx.scene.pop_clip();
+
+    paint_launcher_footer_spotlight(ctx, r.footer);
+}
+
+fn paint_launcher_search(
+    ctx: &mut PaintCtx,
+    launcher: &Launcher,
+    r: &LauncherRects,
+    hover: &Hover,
+) {
+    let t = *ctx.theme;
+    let radius = 12.0;
+    let focused = launcher.caret_visible || !launcher.search.is_empty();
+    ctx.scene
+        .fill_rounded_rect(r.search, radius, t.colors.view_bg);
+    // Miękka akcentowa aureola fokusu.
+    ctx.scene.stroke_rounded_rect(
+        r.search,
+        radius,
+        2.0,
+        t.colors
+            .accent
+            .scale_alpha(if focused { 0.16 } else { 0.0 }),
+    );
+    ctx.scene.stroke_rounded_rect(
+        r.search,
+        radius,
+        1.0,
+        if focused {
+            t.colors.accent.scale_alpha(0.55)
+        } else {
+            t.colors.border
+        },
+    );
+
+    let icon = Rect::from_xywh(r.search.x() + 14.0, r.search.center().y - 9.0, 18.0, 18.0);
+    panel_icon(
+        ctx,
+        IconName::Search,
+        icon,
+        if focused {
+            t.colors.accent.scale_alpha(0.9)
+        } else {
+            t.colors.dim_text
+        },
+    );
+    let text_x = icon.right() + 10.0;
+
+    if launcher.search.is_empty() {
+        if launcher.caret_visible {
+            ctx.scene.fill_rect(
+                Rect::from_xywh(text_x, r.search.center().y - 9.0, 2.0, 18.0),
+                t.colors.accent,
+            );
+        }
+        ctx.label_left(
+            text_x + 6.0,
+            r.search.center().y,
+            &tr("Search applications or files…"),
+            t.typography.body.size,
+            weight::NORMAL,
+            t.colors.dim_text,
+        );
+    } else {
+        let clear = r.search_clear;
+        ctx.scene.fill_rounded_rect(
+            clear,
+            clear.height() / 2.0,
+            if hover.is_hovered(clear) {
+                libluna_widgets::hover_fill(&t)
+            } else {
+                t.colors.shade
+            },
+        );
+        panel_icon(
+            ctx,
+            IconName::Close,
+            Rect::from_xywh(clear.center().x - 5.0, clear.center().y - 5.0, 10.0, 10.0),
+            t.colors.text,
+        );
+        let text_max = (clear.x() - 10.0 - text_x).max(0.0);
+        let shown = ellipsize_left(
+            &launcher.search,
+            text_max,
+            t.typography.body.size,
+            weight::NORMAL,
+            ctx.text,
+        );
+        ctx.label_left(
+            text_x,
+            r.search.center().y,
+            &shown,
+            t.typography.body.size,
+            weight::NORMAL,
+            t.colors.text,
+        );
+        if launcher.caret_visible {
+            let width = ctx.measure(&shown, t.typography.body.size, weight::NORMAL);
+            let cursor_x = (text_x + width + 2.0).min(text_x + text_max);
+            ctx.scene.fill_rect(
+                Rect::from_xywh(cursor_x, r.search.center().y - 9.0, 2.0, 18.0),
+                t.colors.accent,
+            );
+        }
+    }
+}
+
+fn paint_launcher_section(ctx: &mut PaintCtx, rect: Rect, label: &str) {
+    let t = *ctx.theme;
+    let cap = t.typography.caption.size;
+    // Akcentowa kropka zamiast nudnego nagłówka.
+    ctx.scene.fill_circle(
+        Point::new(rect.x() + 6.0, rect.center().y),
+        2.5,
+        t.colors.accent.scale_alpha(0.75),
+    );
+    ctx.label_left(
+        rect.x() + 16.0,
+        rect.center().y,
+        label,
+        cap,
+        weight::MEDIUM,
+        t.colors.dim_text,
+    );
+    // Cienka linia po etykiecie domyka sekcję bez ciężkiego tła.
+    let label_right = rect.x() + 16.0 + ctx.measure(label, cap, weight::MEDIUM) + 10.0;
+    if label_right < rect.right() - 6.0 {
+        ctx.scene.fill_rect(
+            Rect::from_xywh(
+                label_right,
+                rect.center().y - 0.5,
+                rect.right() - 6.0 - label_right,
+                1.0,
+            ),
+            t.colors.border.scale_alpha(0.22),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_launcher_entry(
+    ctx: &mut PaintCtx,
+    rect: Rect,
+    entry: &LauncherEntry,
+    apps: &[App],
+    selected: bool,
+    hovered: bool,
+    icon_theme: IconTheme,
+) {
+    let t = *ctx.theme;
+    if selected || hovered {
+        let fill = if selected {
+            t.colors.accent.scale_alpha(0.12)
+        } else {
+            libluna_widgets::hover_fill(&t)
+        };
+        ctx.scene.fill_rounded_rect(rect, t.radius.medium, fill);
+        if selected {
+            ctx.scene.stroke_rounded_rect(
+                rect,
+                t.radius.medium,
+                1.0,
+                t.colors.accent.scale_alpha(0.40),
+            );
+            // Pionowy akcent przy lewej krawędzi zaznaczonego wiersza.
+            let bar = Rect::from_xywh(rect.x() + 3.0, rect.center().y - 13.0, 3.0, 26.0);
+            ctx.scene.fill_rounded_rect(bar, 1.5, t.colors.accent);
+        }
+    }
+
+    let cap = t.typography.caption.size;
+    let body = t.typography.body.size;
+
+    let (icon_name, theme_icon, title, subtitle, badge, right_value, icon_bg, icon_fg) = match entry
+    {
+        LauncherEntry::App { index } => {
+            let app = &apps[*index];
+            let (bg, fg) = icon_colors(&t, icon_theme);
+            let category = friendly_category(app);
+            let subtitle = app
+                .description
+                .clone()
+                .filter(|description| !description.trim().is_empty())
+                .unwrap_or_else(|| category.clone());
+            (
+                app.icon,
+                app.theme_icon.as_deref(),
+                app.name.clone(),
+                subtitle,
+                Some(category),
+                None,
+                bg,
+                fg,
+            )
+        }
+        LauncherEntry::File { name, dir, .. } => (
+            file_icon(name),
+            None,
+            name.clone(),
+            dir.clone(),
+            Some(tr("File")),
+            None,
+            t.colors.view_bg,
+            t.colors.text,
+        ),
+        LauncherEntry::Calculator { expression, result } => (
+            IconName::Calculator,
+            None,
+            tr("Calculator"),
+            expression.clone(),
+            None,
+            Some(format!("= {result}")),
+            t.colors.accent.scale_alpha(0.14),
+            t.colors.accent,
+        ),
+        LauncherEntry::OpenUrl { url } => (
+            IconName::Globe,
+            None,
+            tr("Open website"),
+            url.clone(),
+            Some(tr("Web")),
+            None,
+            t.colors.accent.scale_alpha(0.14),
+            t.colors.accent,
+        ),
+        LauncherEntry::SearchWeb { query, .. } => (
+            IconName::Search,
+            None,
+            tr("Search the web"),
+            query.clone(),
+            Some(tr("Web")),
+            None,
+            t.colors.accent.scale_alpha(0.14),
+            t.colors.accent,
+        ),
+        LauncherEntry::Section(_) => return,
+    };
+
+    let icon_box = Rect::from_xywh(rect.x() + 8.0, rect.center().y - 18.0, 36.0, 36.0);
+    ctx.scene.fill_rounded_rect(icon_box, 9.0, icon_bg);
+    ctx.scene.stroke_rounded_rect(
+        icon_box,
+        9.0,
+        1.0,
+        t.colors
+            .border
+            .scale_alpha(if selected { 0.55 } else { 0.30 }),
+    );
+    let icon_rect = Rect::from_xywh(icon_box.x() + 7.0, icon_box.y() + 7.0, 22.0, 22.0);
+    if !paint_named_icon(ctx, theme_icon, icon_rect) {
+        paint_icon(ctx, icon_name, icon_rect, icon_fg);
+    }
+
+    // Right side: Enter hint, badge or calculator result.
+    let mut right = rect.right() - 10.0;
+    if selected {
+        let enter = "↵ Enter";
+        let width = ctx.measure(enter, cap, weight::MEDIUM) + 16.0;
+        let key = Rect::from_xywh(right - width, rect.center().y - 11.0, width, 22.0);
+        ctx.scene.fill_rounded_rect(key, 6.0, t.colors.shade);
+        ctx.scene
+            .stroke_rounded_rect(key, 6.0, 1.0, t.colors.border.scale_alpha(0.6));
+        ctx.label_center(
+            key.center().x,
+            key.center().y,
+            enter,
+            cap,
+            weight::MEDIUM,
+            t.colors.dim_text,
+        );
+        right = key.x() - 8.0;
+    }
+    if let Some(value) = right_value {
+        let width = ctx.measure(&value, body, weight::BOLD);
+        ctx.label_right(
+            right,
+            rect.center().y,
+            &value,
+            body,
+            weight::BOLD,
+            t.colors.accent,
+        );
+        right -= width + 12.0;
+    }
+    if let Some(label) = badge {
+        let width = ctx.measure(&label, cap, weight::NORMAL) + 16.0;
+        let pill = Rect::from_xywh(right - width, rect.center().y - 10.0, width, 20.0);
+        ctx.scene
+            .fill_rounded_rect(pill, 10.0, t.colors.view_bg.scale_alpha(0.7));
+        ctx.label_center(
+            pill.center().x,
+            pill.center().y,
+            &label,
+            cap,
+            weight::NORMAL,
+            t.colors.dim_text,
+        );
+        right = pill.x() - 10.0;
+    }
+
+    let text_x = icon_box.right() + 12.0;
+    let text_max = (right - text_x).max(0.0);
+    let title = ellipsize(&title, text_max, body, weight::MEDIUM, ctx.text);
+    ctx.label_left(
+        text_x,
+        rect.center().y - 8.0,
+        &title,
+        body,
+        weight::MEDIUM,
+        t.colors.text,
+    );
+    if !subtitle.is_empty() {
+        let subtitle = ellipsize(&subtitle, text_max, cap, weight::NORMAL, ctx.text);
+        ctx.label_left(
+            text_x,
+            rect.center().y + 10.0,
+            &subtitle,
+            cap,
+            weight::NORMAL,
+            t.colors.dim_text,
+        );
+    }
+}
+
+fn friendly_category(app: &App) -> String {
+    let raw = app
+        .categories
+        .first()
+        .map(String::as_str)
+        .unwrap_or(app.category.as_str());
+    let key = match raw {
+        "AudioVideo" | "Audio" | "Video" => "Multimedia",
+        "Development" | "Utility" => "Tools",
+        "Graphics" => "Graphics",
+        "Network" => "Internet",
+        "Office" => "Office",
+        "Game" => "Games",
+        "System" | "Settings" => "System",
+        _ => "Other",
+    };
+    tr(key)
+}
+
+fn file_icon(name: &str) -> IconName {
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+    match extension.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "svg" => IconName::Image,
+        "mp4" | "mkv" | "webm" | "avi" | "mov" => IconName::Video,
+        "mp3" | "flac" | "ogg" | "wav" | "m4a" => IconName::Music,
+        "zip" | "tar" | "gz" | "xz" | "7z" | "rar" => IconName::Archive,
+        _ => IconName::Document,
+    }
+}
+
+fn paint_launcher_footer_spotlight(ctx: &mut PaintCtx, footer: Rect) {
+    let t = *ctx.theme;
+    let cap = t.typography.caption.size;
+    ctx.scene.fill_rect(
+        Rect::from_xywh(footer.x(), footer.y(), footer.width().max(0.0), 1.0),
+        t.colors.border.scale_alpha(0.28),
+    );
+
+    let hints = [
+        ("↑ ↓", tr("Navigate")),
+        ("↵", tr("Run")),
+        ("Esc", tr("Close launcher")),
+    ];
+    let mut x = footer.x() + 4.0;
+    for (key, label) in hints {
+        let key_width = ctx.measure(key, cap, weight::MEDIUM) + 16.0;
+        let key_rect = Rect::from_xywh(x, footer.center().y - 9.0, key_width, 18.0);
+        ctx.scene.fill_rounded_rect(key_rect, 5.0, t.colors.shade);
+        ctx.scene
+            .stroke_rounded_rect(key_rect, 5.0, 1.0, t.colors.border.scale_alpha(0.5));
+        ctx.label_center(
+            key_rect.center().x,
+            key_rect.center().y,
+            key,
+            cap,
+            weight::NORMAL,
+            t.colors.dim_text,
+        );
+        x = key_rect.right() + 6.0;
+        let label_width = ctx.measure(&label, cap, weight::NORMAL);
+        ctx.label_left(
+            x,
+            footer.center().y,
+            &label,
+            cap,
+            weight::NORMAL,
+            t.colors.dim_text,
+        );
+        x += label_width + 14.0;
+    }
+
+    let version = format!("Luna {}", libluna_core::VERSION);
+    let version_width = ctx.measure(&version, cap, weight::NORMAL);
+    let version_right = footer.right() - 4.0;
+    // Mała akcentowa kropka-księżyc przed wersją.
+    ctx.scene.fill_circle(
+        Point::new(version_right - version_width - 9.0, footer.center().y),
+        2.5,
+        t.colors.accent.scale_alpha(0.8),
+    );
+    ctx.label_right(
+        version_right,
+        footer.center().y,
+        &version,
+        cap,
+        weight::NORMAL,
+        t.colors.dim_text,
+    );
+}
+
+/// Legacy grid/list/carousel painter, kept for the headless docs previews.
+///
+/// The live shell now uses [`paint_launcher`] (spotlight layout).
+#[allow(dead_code)]
+fn paint_launcher_legacy(
+    apps: &[App],
+    launcher: &Launcher,
+    hover: &Hover,
+    icon_theme: IconTheme,
+    ctx: &mut PaintCtx,
+    area: Rect,
+) {
+    let t = *ctx.theme;
+    let chips = launcher.chips(apps);
+    let r = launcher_rects(area, &t, ctx.text, &chips);
+
+    ctx.scene
+        .fill_rounded_rect(area, t.radius.large, t.colors.card_bg);
+    // Starszy widok korzysta z tej samej płaskiej powierzchni co launcher spotlight.
+    ctx.scene
+        .stroke_rounded_rect(area, t.radius.large, 1.0, t.colors.border);
+
+    paint_launcher_brand(ctx, launcher, &r, hover);
+
+    let filtered = launcher.visible_apps(apps);
+    let searching = !launcher.search.trim().is_empty();
+    let title = if searching {
+        tr("Search results")
+    } else {
+        launcher.category.label()
+    };
+    ctx.label_left(
+        r.header.x(),
+        r.header.center().y,
+        &title,
+        t.typography.heading.size,
+        weight::BOLD,
+        t.colors.text,
+    );
+
+    // Licznik pozycji w bieżącym widoku — mała pigułka przy tytule.
+    let count = filtered.len().to_string();
+    let title_w = ctx.measure(&title, t.typography.heading.size, weight::BOLD);
+    let count_w = ctx.measure(&count, t.typography.caption.size, weight::MEDIUM) + 14.0;
+    let count_rect = Rect::from_xywh(
+        r.header.x() + title_w + t.spacing.sm,
+        r.header.center().y - 10.0,
+        count_w,
+        20.0,
+    );
+    ctx.scene
+        .fill_rounded_rect(count_rect, 10.0, t.colors.accent.scale_alpha(0.14));
+    ctx.label_center(
+        count_rect.center().x,
+        count_rect.center().y,
+        &count,
+        t.typography.caption.size,
+        weight::MEDIUM,
+        t.colors.accent,
+    );
+
+    // Podpowiedź obok tytułu: jak przypinać aplikacje (PPM). Nie wchodzi pod przełącznik.
+    let hint_x = count_rect.right() + t.spacing.lg;
+    let hint_max = r.header.right() - t.spacing.sm - hint_x;
+    if !searching && hint_max > 40.0 {
+        let hint = ellipsize(
+            &tr("Right-click for options"),
+            hint_max,
+            t.typography.caption.size,
+            weight::NORMAL,
+            ctx.text,
+        );
+        ctx.label_left(
+            hint_x,
+            r.header.center().y,
+            &hint,
+            t.typography.caption.size,
+            weight::NORMAL,
+            t.colors.dim_text,
+        );
+    }
+
+    // Dock kategorii — poziomy rząd tokenów pod nagłówkiem.
+    paint_launcher_categories(ctx, apps, launcher, &r, hover);
+
+    // Pole wyszukiwania — pigułka w stylu palety poleceń.
+    let search_radius = r.search.height() / 2.0;
+    ctx.scene
+        .fill_rounded_rect(r.search, search_radius, t.colors.view_bg);
+    ctx.scene.stroke_rounded_rect(
+        r.search,
+        search_radius,
+        1.0,
+        if launcher.caret_visible || !launcher.search.is_empty() {
+            t.colors.accent.scale_alpha(0.55)
+        } else {
+            t.colors.border
+        },
+    );
+
+    let s_icon_sz = 18.0;
     let s_icon_rect = Rect::from_xywh(
         r.search.x() + t.spacing.sm,
         r.search.center().y - s_icon_sz / 2.0,
         s_icon_sz,
         s_icon_sz,
     );
-    panel_icon(ctx, IconName::Search, s_icon_rect, t.colors.dim_text);
+    ctx.scene.fill_circle(
+        s_icon_rect.center(),
+        11.0,
+        t.colors.accent.scale_alpha(0.14),
+    );
+    panel_icon(ctx, IconName::Search, s_icon_rect, t.colors.accent);
 
     let search_x = s_icon_rect.right() + t.spacing.sm;
     if launcher.search.is_empty() {
@@ -5806,22 +7567,47 @@ pub fn paint_launcher(
         }
     }
 
+    // Delikatne podkreślenie, gdy można pisać — paleta jest aktywna.
+    if launcher.caret_visible {
+        ctx.scene.fill_rounded_rect(
+            Rect::from_xywh(
+                r.search.x() + 18.0,
+                r.search.bottom() - 2.0,
+                (r.search.width() - 36.0).max(0.0),
+                2.0,
+            ),
+            1.0,
+            t.colors.accent.scale_alpha(0.5),
+        );
+    }
+
     // Filtrowana lista aplikacji. `hover` jest indeksem w pełnej liście `apps`,
     // a poniższe pętle iterują po liście po filtrze (przypięte/ostatnio używane
     // idą na górę) — porównujemy więc aplikacje, nie indeksy. Wcześniej porównanie
     // `hover == Some(i)` podświetlało inny kafelek niż ten pod kursorem.
-    let filtered = launcher.visible_apps(apps);
     let hover = launcher.hover;
     let scroll = launcher.scroll;
     ctx.scene.push_clip(r.content);
 
     if filtered.is_empty() {
+        let c = r.content.center();
+        ctx.scene.fill_circle(
+            Point::new(c.x, c.y - 24.0),
+            32.0,
+            t.colors.accent.scale_alpha(0.10),
+        );
+        panel_icon(
+            ctx,
+            IconName::Moon,
+            Rect::from_xywh(c.x - 15.0, c.y - 39.0, 30.0, 30.0),
+            t.colors.accent.scale_alpha(0.85),
+        );
         ctx.label_center(
-            r.content.center().x,
-            r.content.center().y,
+            c.x,
+            c.y + 22.0,
             &tr("No applications found"),
             t.typography.body.size,
-            weight::NORMAL,
+            weight::MEDIUM,
             t.colors.dim_text,
         );
     } else {
@@ -5858,6 +7644,12 @@ pub fn paint_launcher(
             }
             LauncherView::Carousel => {
                 for (i, app) in filtered.iter().enumerate() {
+                    let card = carousel_card(r.content, i, launcher.carousel);
+                    // Nie rysujemy „wystających” skrawków kart na krawędziach —
+                    // deck wygląda czyściej, a pełne karty i tak są widoczne.
+                    if card.right() < r.content.x() + 64.0 || card.x() > r.content.right() - 64.0 {
+                        continue;
+                    }
                     paint_carousel_card(
                         app,
                         i == launcher.carousel,
@@ -5865,13 +7657,82 @@ pub fn paint_launcher(
                         launcher.is_pinned(app),
                         icon_theme,
                         ctx,
-                        carousel_card(r.content, i, launcher.carousel),
+                        card,
                     );
                 }
             }
         }
     }
     ctx.scene.pop_clip();
+    if launcher.view == LauncherView::Carousel {
+        paint_carousel_indicator(ctx, r.footer, launcher, filtered.len());
+    } else {
+        paint_launcher_footer(ctx, r.footer);
+    }
+}
+
+/// Wskaźnik pozycji w decku karuzeli — w pasie u dołu.
+fn paint_carousel_indicator(ctx: &mut PaintCtx, footer: Rect, launcher: &Launcher, count: usize) {
+    if count <= 1 {
+        return;
+    }
+    let t = ctx.theme;
+    let label = format!("{} / {}", launcher.carousel.min(count - 1) + 1, count);
+    let cap = t.typography.caption.size;
+    let w = ctx.measure(&label, cap, weight::MEDIUM) + 22.0;
+    let pill = Rect::from_xywh(
+        footer.center().x - w / 2.0,
+        footer.center().y - 10.0,
+        w,
+        20.0,
+    );
+    ctx.scene.fill_rounded_rect(pill, 10.0, t.colors.shade);
+    ctx.label_center(
+        pill.center().x,
+        pill.center().y,
+        &label,
+        cap,
+        weight::MEDIUM,
+        t.colors.accent,
+    );
+}
+
+/// Dyskretne podpowiedzi klawiatury w pasie u dołu listy/siatki.
+fn paint_launcher_footer(ctx: &mut PaintCtx, footer: Rect) {
+    let t = ctx.theme;
+    ctx.scene.fill_rect(
+        Rect::from_xywh(
+            footer.x() + 16.0,
+            footer.y(),
+            (footer.width() - 32.0).max(0.0),
+            1.0,
+        ),
+        t.colors.border.scale_alpha(0.28),
+    );
+    let hints = ["↑ ↓", "Enter", "Esc"];
+    let cap = t.typography.caption.size;
+    let gap = 6.0;
+    let widths: Vec<f64> = hints
+        .iter()
+        .map(|h| ctx.measure(h, cap, weight::NORMAL) + 14.0)
+        .collect();
+    let total: f64 = widths.iter().sum::<f64>() + gap * (hints.len() as f64 - 1.0);
+    let mut x = footer.center().x - total / 2.0;
+    for (hint, w) in hints.iter().zip(widths) {
+        let key = Rect::from_xywh(x, footer.center().y - 9.0, w, 18.0);
+        ctx.scene.fill_rounded_rect(key, 5.0, t.colors.shade);
+        ctx.scene
+            .stroke_rounded_rect(key, 5.0, 1.0, t.colors.border.scale_alpha(0.5));
+        ctx.label_center(
+            key.center().x,
+            key.center().y,
+            hint,
+            cap,
+            weight::NORMAL,
+            t.colors.dim_text,
+        );
+        x += w + gap;
+    }
 }
 
 /// Czy aplikacja `app` jest pod kursorem.
@@ -5885,7 +7746,37 @@ fn launcher_app_hovered(apps: &[App], hover: Option<usize>, app: &App) -> bool {
         .is_some_and(|hovered| std::ptr::eq(hovered, app))
 }
 
-/// Kafelek siatki: ikona + nazwa; zaznaczony wyróżniony akcentem.
+/// Rysuje okrągły „dysk” aplikacji z przyciętą ikoną (również dla PNG z motywu).
+#[allow(clippy::too_many_arguments)]
+fn paint_app_disc(
+    ctx: &mut PaintCtx,
+    app: &App,
+    center: Point,
+    radius: f64,
+    icon: f64,
+    bg: Color,
+    fg: Color,
+    ring: Option<Color>,
+) {
+    ctx.scene.fill_circle(center, radius, bg);
+    let ir = Rect::from_xywh(center.x - icon / 2.0, center.y - icon / 2.0, icon, icon);
+    let clip = Rect::from_xywh(
+        center.x - radius,
+        center.y - radius,
+        radius * 2.0,
+        radius * 2.0,
+    );
+    ctx.scene.push_clip_rounded(clip, radius);
+    if !libluna_widgets::paint_named_icon(ctx, app.theme_icon.as_deref(), ir) {
+        paint_icon(ctx, app.icon, ir, fg);
+    }
+    ctx.scene.pop_clip();
+    if let Some(color) = ring {
+        ctx.scene.stroke_circle(center, radius + 2.5, 1.5, color);
+    }
+}
+
+/// Kafelek siatki: duży okrągły dysk z ikoną i podpisem (bez prostokątnej karty).
 #[allow(clippy::too_many_arguments)]
 fn paint_grid_tile(
     app: &App,
@@ -5897,63 +7788,67 @@ fn paint_grid_tile(
     rect: Rect,
 ) {
     let t = ctx.theme;
+    let disc_r = 27.0;
+    let center = Point::new(rect.center().x, rect.y() + disc_r + 6.0);
+    let (icon_bg, icon_fg) = icon_colors(t, icon_theme);
     let bg = if selected {
-        t.colors.accent.scale_alpha(0.12)
+        t.colors.accent.scale_alpha(0.20)
     } else {
-        t.colors.view_bg
+        icon_bg
     };
-    ctx.scene.fill_rounded_rect(rect, t.radius.medium, bg);
-    if hovered && !selected {
+    let fg = if selected { t.colors.accent } else { icon_fg };
+
+    if selected {
         ctx.scene
-            .fill_rounded_rect(rect, t.radius.medium, libluna_widgets::hover_fill(t));
-    }
-    let border = if selected {
-        t.colors.accent
+            .stroke_circle(center, disc_r + 5.0, 1.0, t.colors.accent.scale_alpha(0.35));
     } else if hovered {
-        t.colors.accent.scale_alpha(0.55)
-    } else {
-        t.colors.border
-    };
-    ctx.scene.stroke_rounded_rect(
-        rect,
-        t.radius.medium,
+        ctx.scene
+            .fill_circle(center, disc_r + 5.0, libluna_widgets::hover_fill(t));
+    }
+    paint_app_disc(
+        ctx,
+        app,
+        center,
+        disc_r,
+        38.0,
+        bg,
+        fg,
         if selected {
-            2.0
-        } else if hovered {
-            1.5
+            Some(t.colors.accent)
         } else {
-            1.0
+            None
         },
-        border,
     );
 
-    let icon = Rect::from_xywh(rect.center().x - 20.0, rect.y() + 10.0, 40.0, 40.0);
-    let (icon_bg, icon_fg) = icon_colors(t, icon_theme);
-    if !libluna_widgets::paint_named_icon(ctx, app.theme_icon.as_deref(), icon) {
-        ctx.scene.fill_rounded_rect(icon, t.radius.small, icon_bg);
-        paint_icon(ctx, app.icon, icon, icon_fg);
-    }
+    let name_weight = if selected {
+        weight::MEDIUM
+    } else {
+        weight::NORMAL
+    };
+    let name = ellipsize(
+        &app.name,
+        rect.width() - 12.0,
+        t.typography.caption.size,
+        name_weight,
+        ctx.text,
+    );
     ctx.label_center(
         rect.center().x,
-        icon.bottom() + 12.0,
-        &app.name,
+        rect.bottom() - 9.0,
+        &name,
         t.typography.caption.size,
-        weight::NORMAL,
+        name_weight,
         t.colors.text,
     );
+
     if pinned {
-        let badge = Rect::from_xywh(rect.right() - 26.0, rect.y() + 6.0, 20.0, 20.0);
-        ctx.scene
-            .fill_circle(badge.center(), badge.width() / 2.0, t.colors.shade);
+        let badge = Point::new(center.x + disc_r * 0.72, center.y - disc_r * 0.72);
+        ctx.scene.fill_circle(badge, 8.0, t.colors.card_bg);
+        ctx.scene.stroke_circle(badge, 8.0, 1.0, t.colors.accent);
         panel_icon(
             ctx,
-            IconName::Pin,
-            Rect::from_xywh(
-                badge.x() + 3.0,
-                badge.y() + 3.0,
-                badge.width() - 6.0,
-                badge.height() - 6.0,
-            ),
+            IconName::Star,
+            Rect::from_xywh(badge.x - 5.0, badge.y - 5.0, 10.0, 10.0),
             t.colors.accent,
         );
     }
@@ -5971,81 +7866,114 @@ fn paint_list_row(
     rect: Rect,
 ) {
     let t = ctx.theme;
-    let bg = if selected {
-        t.colors.accent.scale_alpha(0.12)
-    } else {
-        t.colors.view_bg
-    };
-    ctx.scene.fill_rounded_rect(rect, t.radius.medium, bg);
+    let radius = 12.0;
+    if selected {
+        ctx.scene
+            .fill_rounded_rect(rect, radius, t.colors.accent.scale_alpha(0.08));
+        // Akcentowy „rail” po lewej — czytelny nawet na jasnym motywie.
+        ctx.scene.fill_rounded_rect(
+            Rect::from_xywh(rect.x() + 2.0, rect.y() + 12.0, 3.0, rect.height() - 24.0),
+            1.5,
+            t.colors.accent,
+        );
+    } else if hovered {
+        ctx.scene
+            .fill_rounded_rect(rect, radius, libluna_widgets::hover_fill(t));
+    }
+
+    let disc_r = 19.0;
+    let center = Point::new(rect.x() + 16.0 + disc_r, rect.center().y);
+    let (icon_bg, icon_fg) = icon_colors(t, icon_theme);
     if hovered && !selected {
         ctx.scene
-            .fill_rounded_rect(rect, t.radius.medium, libluna_widgets::hover_fill(t));
+            .fill_circle(center, disc_r + 4.0, libluna_widgets::hover_fill(t));
     }
-    let border = if selected {
-        t.colors.accent
-    } else if hovered {
-        t.colors.accent.scale_alpha(0.55)
-    } else {
-        t.colors.border
-    };
-    ctx.scene.stroke_rounded_rect(
-        rect,
-        t.radius.medium,
+    paint_app_disc(
+        ctx,
+        app,
+        center,
+        disc_r,
+        26.0,
         if selected {
-            2.0
-        } else if hovered {
-            1.5
+            t.colors.accent.scale_alpha(0.18)
         } else {
-            1.0
+            icon_bg
         },
-        border,
+        if selected { t.colors.accent } else { icon_fg },
+        if selected {
+            Some(t.colors.accent)
+        } else {
+            None
+        },
     );
 
-    let icon = Rect::from_xywh(rect.x() + t.spacing.md, rect.center().y - 18.0, 36.0, 36.0);
-    let (icon_bg, icon_fg) = icon_colors(t, icon_theme);
-    if !libluna_widgets::paint_named_icon(ctx, app.theme_icon.as_deref(), icon) {
-        ctx.scene.fill_rounded_rect(icon, t.radius.small, icon_bg);
-        paint_icon(ctx, app.icon, icon, icon_fg);
+    // Strzałka „uruchom” po prawej (dyskretna).
+    let chevron = Rect::from_xywh(rect.right() - 22.0, rect.center().y - 7.0, 14.0, 14.0);
+    panel_icon(
+        ctx,
+        IconName::ChevronRight,
+        chevron,
+        t.colors
+            .dim_text
+            .scale_alpha(if selected { 0.9 } else { 0.45 }),
+    );
+
+    let mut text_right = chevron.x() - t.spacing.sm;
+    if pinned {
+        let badge = Point::new(text_right - 9.0, rect.center().y);
+        ctx.scene
+            .fill_circle(badge, 9.0, t.colors.accent.scale_alpha(0.16));
+        panel_icon(
+            ctx,
+            IconName::Star,
+            Rect::from_xywh(badge.x - 5.0, badge.y - 5.0, 10.0, 10.0),
+            t.colors.accent,
+        );
+        text_right = badge.x - 9.0 - t.spacing.sm;
     }
-    ctx.label_left(
-        icon.right() + t.spacing.md,
-        rect.center().y,
+
+    let text_x = center.x + disc_r + 12.0;
+    let name = ellipsize(
         &app.name,
+        (text_right - text_x).max(0.0),
+        t.typography.body.size,
+        weight::MEDIUM,
+        ctx.text,
+    );
+    ctx.label_left(
+        text_x,
+        rect.center().y - 7.0,
+        &name,
         t.typography.body.size,
         weight::MEDIUM,
         t.colors.text,
     );
-    ctx.label_right(
-        rect.right() - t.spacing.md,
-        rect.center().y,
+    let cat = ellipsize(
         &app.category,
+        (text_right - text_x).max(0.0),
+        t.typography.caption.size,
+        weight::NORMAL,
+        ctx.text,
+    );
+    ctx.label_left(
+        text_x,
+        rect.center().y + 10.0,
+        &cat,
         t.typography.caption.size,
         weight::NORMAL,
         t.colors.dim_text,
     );
-    if pinned {
-        // Pinezka tuż przed kategorią, żeby nie nachodziły na siebie.
-        let cat_w = ctx.measure(&app.category, t.typography.caption.size, weight::NORMAL);
-        let badge = Rect::from_xywh(
-            rect.right() - t.spacing.md - cat_w - t.spacing.sm - 20.0,
-            rect.center().y - 10.0,
-            20.0,
-            20.0,
-        );
-        ctx.scene
-            .fill_circle(badge.center(), badge.width() / 2.0, t.colors.shade);
-        panel_icon(
-            ctx,
-            IconName::Pin,
-            Rect::from_xywh(
-                badge.x() + 3.0,
-                badge.y() + 3.0,
-                badge.width() - 6.0,
-                badge.height() - 6.0,
-            ),
-            t.colors.accent,
-        );
-    }
+
+    // Cienki separator między wierszami (w szczelinie).
+    ctx.scene.fill_rect(
+        Rect::from_xywh(
+            rect.x() + 16.0,
+            rect.bottom() + 4.0,
+            (rect.width() - 32.0).max(0.0),
+            1.0,
+        ),
+        t.colors.border.scale_alpha(0.35),
+    );
 }
 
 /// Karta karuzeli: duża ikona + nazwa; wybrana wyróżniona akcentem.
@@ -6060,75 +7988,104 @@ fn paint_carousel_card(
     rect: Rect,
 ) {
     let t = ctx.theme;
-    let bg = if selected {
-        t.colors.accent.scale_alpha(0.12)
-    } else {
-        t.colors.view_bg
-    };
-    ctx.scene.fill_rounded_rect(rect, t.radius.large, bg);
-    if hovered && !selected {
-        ctx.scene
-            .fill_rounded_rect(rect, t.radius.large, libluna_widgets::hover_fill(t));
-    }
-    let border = if selected {
-        t.colors.accent
-    } else if hovered {
-        t.colors.accent.scale_alpha(0.55)
-    } else {
-        t.colors.border
-    };
-    ctx.scene.stroke_rounded_rect(
-        rect,
-        t.radius.large,
+    // Boki „orbit”: mniejsze dyski w tle, środek dominuje.
+    let scale = if selected { 1.0 } else { 0.78 };
+    let card = Rect::from_xywh(
+        rect.center().x - rect.width() * scale / 2.0,
+        rect.center().y - rect.height() * scale / 2.0,
+        rect.width() * scale,
+        rect.height() * scale,
+    );
+    let (disc_r, icon_px) = if selected { (54.0, 64.0) } else { (30.0, 38.0) };
+    let center = Point::new(
+        card.center().x,
         if selected {
-            2.0
-        } else if hovered {
-            1.5
+            card.y() + 92.0
         } else {
-            1.0
+            card.center().y
         },
-        border,
+    );
+    let (icon_bg, icon_fg) = icon_colors(t, icon_theme);
+    let bg = if selected {
+        t.colors.accent.scale_alpha(0.20)
+    } else {
+        icon_bg.scale_alpha(0.85)
+    };
+    let fg = if selected { t.colors.accent } else { icon_fg };
+
+    if selected {
+        ctx.scene
+            .stroke_circle(center, disc_r + 7.0, 1.0, t.colors.accent.scale_alpha(0.35));
+    } else if hovered {
+        ctx.scene
+            .fill_circle(center, disc_r + 5.0, libluna_widgets::hover_fill(t));
+    }
+    paint_app_disc(
+        ctx,
+        app,
+        center,
+        disc_r,
+        icon_px,
+        bg,
+        fg,
+        if selected {
+            Some(t.colors.accent)
+        } else {
+            None
+        },
     );
 
-    let icon = Rect::from_xywh(rect.center().x - 34.0, rect.y() + 36.0, 68.0, 68.0);
-    let (icon_bg, icon_fg) = icon_colors(t, icon_theme);
-    if !libluna_widgets::paint_named_icon(ctx, app.theme_icon.as_deref(), icon) {
-        ctx.scene.fill_rounded_rect(icon, t.radius.medium, icon_bg);
-        paint_icon(ctx, app.icon, icon, icon_fg);
+    if selected {
+        let name_size = t.typography.body.size + 2.0;
+        let name = ellipsize(
+            &app.name,
+            card.width() - 16.0,
+            name_size,
+            weight::BOLD,
+            ctx.text,
+        );
+        ctx.label_center(
+            card.center().x,
+            center.y + disc_r + 26.0,
+            &name,
+            name_size,
+            weight::BOLD,
+            t.colors.text,
+        );
+        ctx.label_center(
+            card.center().x,
+            center.y + disc_r + 46.0,
+            &app.category,
+            t.typography.caption.size,
+            weight::NORMAL,
+            t.colors.accent,
+        );
+    } else {
+        let name = ellipsize(
+            &app.name,
+            card.width() - 12.0,
+            t.typography.caption.size,
+            weight::NORMAL,
+            ctx.text,
+        );
+        ctx.label_center(
+            card.center().x,
+            center.y + disc_r + 18.0,
+            &name,
+            t.typography.caption.size,
+            weight::NORMAL,
+            t.colors.dim_text,
+        );
     }
-    ctx.label_center(
-        rect.center().x,
-        icon.bottom() + 24.0,
-        &app.name,
-        t.typography.body.size,
-        if selected {
-            weight::BOLD
-        } else {
-            weight::MEDIUM
-        },
-        t.colors.text,
-    );
-    ctx.label_center(
-        rect.center().x,
-        icon.bottom() + 44.0,
-        &app.category,
-        t.typography.caption.size,
-        weight::NORMAL,
-        t.colors.dim_text,
-    );
+
     if pinned {
-        let badge = Rect::from_xywh(rect.right() - 30.0, rect.y() + 10.0, 22.0, 22.0);
-        ctx.scene
-            .fill_circle(badge.center(), badge.width() / 2.0, t.colors.shade);
+        let badge = Point::new(center.x + disc_r * 0.72, center.y - disc_r * 0.72);
+        ctx.scene.fill_circle(badge, 8.0, t.colors.card_bg);
+        ctx.scene.stroke_circle(badge, 8.0, 1.0, t.colors.accent);
         panel_icon(
             ctx,
-            IconName::Pin,
-            Rect::from_xywh(
-                badge.x() + 4.0,
-                badge.y() + 4.0,
-                badge.width() - 8.0,
-                badge.height() - 8.0,
-            ),
+            IconName::Star,
+            Rect::from_xywh(badge.x - 5.0, badge.y - 5.0, 10.0, 10.0),
             t.colors.accent,
         );
     }
@@ -6573,7 +8530,10 @@ mod tests {
     fn render_quick_panel_preview() {
         use libluna_render::{Scene, SoftwareRenderer};
         let text = TextEngine::system();
-        let width = 1920.0;
+        // Węższy, nadpróbkowany kadr — panel zajmuje większą część obrazu,
+        // więc napisy są czytelne po zmniejszeniu w podglądzie dokumentacji.
+        let width = 1100.0;
+        let scale = 2.0;
         let section = QUICK_H + THICKNESS + 28.0;
         let size = Size::new(width, section * 2.0);
         let mut scene = Scene::new();
@@ -6590,6 +8550,7 @@ mod tests {
             let q = quick_panel_rect(bar, &theme);
             let data = QuickData {
                 user: "patryks",
+                avatar: None,
                 preference: ThemePreference::System,
                 dark: i == 1,
                 wifi_on: true,
@@ -6622,8 +8583,9 @@ mod tests {
             hover.set_position(quick_layout(qrect, &theme).tiles[0].center());
             paint_quick_panel(&mut ctx, qrect, &data, &hover);
         }
-        let mut renderer = SoftwareRenderer::new(size.width as u32, size.height as u32);
-        renderer.draw(&scene, 1.0, Theme::light().colors.window_bg);
+        let phys = Size::new(size.width * scale, size.height * scale);
+        let mut renderer = SoftwareRenderer::new(phys.width as u32, phys.height as u32);
+        renderer.draw(&scene, scale, Theme::light().colors.window_bg);
         let png = renderer.encode_png().expect("PNG");
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -6703,18 +8665,78 @@ mod tests {
     }
 
     #[test]
-    fn view_switcher_cycles_and_hit_tests() {
+    fn category_chips_are_generated_from_apps() {
         let theme = Theme::light();
         let text = TextEngine::none();
-        let r = launcher_rects(area(), &theme, &text);
-        for (i, view) in LauncherView::ALL.iter().enumerate() {
+        let area = area();
+        let apps = App::sample();
+        let launcher = Launcher::new();
+        let chips = launcher.chips(&apps);
+        let r = launcher_rects(area, &theme, &text, &chips);
+
+        // Każda kategoria z aplikacjami ma chip i daje się trafić.
+        for category in &chips {
+            let index = LauncherCategory::ALL
+                .iter()
+                .position(|candidate| candidate == category)
+                .unwrap();
+            let rect = r.categories[index].1;
+            assert!(rect.width() > 0.0, "chip {category:?} ma obszar");
             assert_eq!(
-                launcher_view_at(area(), &theme, &text, r.views[i].center()),
-                Some(*view)
+                launcher_sidebar_at(area, &theme, &text, &chips, rect.center()),
+                Some(LauncherSidebarHit::Category(*category))
+            );
+            // Chipy leżą pod polem wyszukiwania i nad wynikami.
+            assert!(rect.y() >= r.search.bottom());
+            assert!(rect.bottom() <= r.content.y());
+        }
+
+        // „Wszystkie” jest zawsze, ale kategoria bez aplikacji nie ma chipu.
+        assert!(chips.contains(&LauncherCategory::All));
+        assert!(!chips.contains(&LauncherCategory::Graphics));
+        assert!(!chips.contains(&LauncherCategory::Games));
+        for category in LauncherCategory::ALL {
+            let index = LauncherCategory::ALL
+                .iter()
+                .position(|candidate| *candidate == category)
+                .unwrap();
+            let has_chip = r.categories[index].1.width() > 0.0;
+            assert_eq!(
+                has_chip,
+                chips.contains(&category),
+                "chip {category:?} zgodny z listą kategorii"
             );
         }
-        assert_eq!(LauncherView::List.next(), LauncherView::Grid);
-        assert_eq!(LauncherView::Carousel.next(), LauncherView::List);
+    }
+
+    #[test]
+    fn favorites_chip_appears_only_with_pins() {
+        let apps = App::sample();
+        let mut launcher = Launcher::new();
+        assert!(!launcher.chips(&apps).contains(&LauncherCategory::Favorites));
+
+        let app = &apps[0];
+        assert!(launcher.toggle_pin(app));
+        assert!(launcher.chips(&apps).contains(&LauncherCategory::Favorites));
+
+        assert!(!launcher.toggle_pin(app));
+        assert!(!launcher.chips(&apps).contains(&LauncherCategory::Favorites));
+    }
+
+    #[test]
+    fn category_without_apps_is_hidden() {
+        let apps = App::sample();
+        let launcher = Launcher::new();
+        let chips = launcher.chips(&apps);
+        assert!(chips.contains(&LauncherCategory::System));
+        assert!(chips.contains(&LauncherCategory::Multimedia));
+
+        let only_system: Vec<App> = apps
+            .into_iter()
+            .filter(|app| app.category == "System")
+            .collect();
+        let chips = launcher.chips(&only_system);
+        assert_eq!(chips, vec![LauncherCategory::All, LauncherCategory::System]);
     }
 
     #[test]
@@ -6734,13 +8756,27 @@ mod tests {
         let max = launcher_scroll_max(&apps, &launcher, area(), &theme, &text);
         assert!(max > 0.0, "lista 12 pozycji powinna się przewijać");
 
-        // Po przewinięciu o jeden wiersz pierwsza pozycja jest nad obszarem → trafiamy w drugą.
-        launcher.scroll = (LIST_ROW_H + 8.0).min(max);
-        let r = launcher_rects(area(), &theme, &text);
+        let entries = launcher.entries(&apps);
+        let first_app = entries
+            .iter()
+            .position(|entry| matches!(entry, LauncherEntry::App { .. }))
+            .expect("lista zaczyna się od aplikacji po nagłówku");
+        let second_app = entries
+            .iter()
+            .enumerate()
+            .skip(first_app + 1)
+            .find(|(_, entry)| matches!(entry, LauncherEntry::App { .. }))
+            .map(|(index, _)| index)
+            .expect("co najmniej dwie aplikacje");
+        // Przewijamy tak, że pierwsza aplikacja wychodzi nad obszar widoku.
+        launcher.scroll = entry_top(&entries, first_app)
+            + entry_height(&entries[first_app])
+            + entry_gap(&entries[first_app]);
+        let r = launcher_rects(area(), &theme, &text, &launcher.chips(&apps));
         let top = Point::new(r.content.x() + 5.0, r.content.y() + 5.0);
         assert_eq!(
-            launcher_app_at(&apps, &launcher, area(), &theme, &text, top),
-            Some(1)
+            launcher_entry_at(&apps, &launcher, area(), &theme, &text, top),
+            Some(second_app)
         );
     }
 
@@ -6752,30 +8788,23 @@ mod tests {
     }
 
     #[test]
-    fn launcher_sidebar_hit_tests_categories_and_power() {
+    fn launcher_layout_has_no_sidebar_or_power_buttons() {
         let theme = Theme::dark();
         let text = TextEngine::none();
         let area = area();
-        let r = launcher_rects(area, &theme, &text);
-        assert!(r.sidebar.width() >= 180.0);
-        for (category, rect) in r.categories {
-            assert_eq!(
-                launcher_sidebar_at(area, &theme, &text, rect.center()),
-                Some(LauncherSidebarHit::Category(category))
-            );
-            // Pasek nie może nachodzić na siatkę aplikacji.
-            assert!(rect.right() <= r.content.x());
-        }
-        assert_eq!(
-            launcher_sidebar_at(area, &theme, &text, r.power[0].center()),
-            Some(LauncherSidebarHit::PowerOff)
-        );
-        assert_eq!(
-            launcher_sidebar_at(area, &theme, &text, r.power[1].center()),
-            Some(LauncherSidebarHit::Logout)
-        );
-        // Klik w pole wyszukiwania nie jest trafieniem w pasek (nie zamyka launchera).
-        assert!(launcher_sidebar_at(area, &theme, &text, r.search.center()).is_none());
+        let apps = App::sample();
+        let chips = Launcher::new().chips(&apps);
+        let r = launcher_rects(area, &theme, &text, &chips);
+        // Spotlight nie ma bocznego paska ani przycisków zasilania.
+        assert_eq!(r.sidebar, Rect::ZERO);
+        assert_eq!(r.switcher, Rect::ZERO);
+        assert!(r.power.iter().all(|rect| *rect == Rect::ZERO));
+        assert!(r.views.iter().all(|rect| *rect == Rect::ZERO));
+        // Pole wyszukiwania jest najwyżej, treść pod chipami, stopka na dole.
+        assert!(r.search.y() < r.categories[1].1.y());
+        assert!(r.content.y() > r.search.bottom());
+        assert!(r.footer.bottom() <= area.bottom());
+        assert!(launcher_sidebar_at(area, &theme, &text, &chips, r.search.center()).is_none());
     }
 
     #[test]
@@ -6798,24 +8827,114 @@ mod tests {
     }
 
     #[test]
-    fn launcher_search_clear_button_hit_test() {
-        let theme = Theme::dark();
-        let text = TextEngine::none();
-        let area = area();
-        let r = launcher_rects(area, &theme, &text);
-        assert!(r.search.contains(r.search_clear.center()));
-        assert!(launcher_search_clear_at(
-            area,
-            &theme,
-            &text,
-            r.search_clear.center()
+    fn empty_view_splits_frequent_and_all_apps() {
+        let apps = App::sample();
+        let mut launcher = Launcher::new();
+        launcher.remember_used(&apps[3]);
+        launcher.remember_used(&apps[5]);
+        let entries = launcher.entries(&apps);
+
+        assert!(matches!(
+            &entries[0],
+            LauncherEntry::Section(label) if label == &tr("Frequently used")
         ));
+        // Najnowsza aplikacja pierwsza.
+        assert!(matches!(entries[1], LauncherEntry::App { index } if index == 5));
+        assert!(matches!(entries[2], LauncherEntry::App { index } if index == 3));
+        assert!(matches!(
+            &entries[3],
+            LauncherEntry::Section(label) if label == &tr("All applications")
+        ));
+
+        let listed: Vec<usize> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                LauncherEntry::App { index } => Some(*index),
+                _ => None,
+            })
+            .collect();
+        // Każda aplikacja dokładnie raz: częste nie dublują się w „Wszystkich”.
+        assert_eq!(listed.len(), apps.len());
+        assert_eq!(&listed[..2], &[5, 3]);
+        assert!(!listed[2..].contains(&5));
+        assert!(!listed[2..].contains(&3));
+        // Ostatnie pliki nie zaśmiecają pustego widoku.
+        assert!(!entries
+            .iter()
+            .any(|entry| matches!(entry, LauncherEntry::File { .. })));
+    }
+
+    #[test]
+    fn empty_view_without_history_lists_all_apps_once() {
+        let apps = App::sample();
+        let launcher = Launcher::new();
+        let entries = launcher.entries(&apps);
+        assert!(matches!(
+            &entries[0],
+            LauncherEntry::Section(label) if label == &tr("Applications")
+        ));
+        let apps_listed = entries
+            .iter()
+            .filter(|entry| matches!(entry, LauncherEntry::App { .. }))
+            .count();
+        assert_eq!(apps_listed, apps.len());
+    }
+
+    #[test]
+    fn entries_start_with_sections_and_navigation_skips_them() {
+        let apps = App::sample();
+        let mut launcher = Launcher::new();
+        let entries = launcher.entries(&apps);
+        assert!(matches!(entries.first(), Some(LauncherEntry::Section(_))));
+        assert!(entries
+            .iter()
+            .any(|entry| matches!(entry, LauncherEntry::App { .. })));
+
+        launcher.selected = Some(0);
+        let first = launcher.selected_entry_index(&entries).unwrap();
+        assert!(entries[first].is_selectable());
+
+        launcher.navigate_entries(&entries, 1);
+        let second = launcher.selected_entry_index(&entries).unwrap();
+        assert!(entries[second].is_selectable());
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn calculator_and_url_queries_are_quick_results() {
+        let mut launcher = Launcher::new();
+        launcher.search = "2+2".to_owned();
+        let entries = launcher.entries(&[]);
+        assert!(matches!(
+            entries.first(),
+            Some(LauncherEntry::Calculator { result, .. }) if result == "4"
+        ));
+
+        launcher.search = "example.com".to_owned();
+        let entries = launcher.entries(&[]);
+        assert!(matches!(
+            entries.first(),
+            Some(LauncherEntry::OpenUrl { url }) if url == "https://example.com"
+        ));
+
+        launcher.search = "kot w butach".to_owned();
+        let entries = launcher.entries(&[]);
+        assert!(entries
+            .iter()
+            .any(|entry| matches!(entry, LauncherEntry::SearchWeb { .. })));
+    }
+
+    #[test]
+    fn launcher_search_clear_button_hit_test() {
+        let area = area();
+        let search = launcher_search_rect(area);
+        let clear = launcher_search_clear_rect(area);
+        assert!(search.contains(clear.center()));
+        assert!(launcher_search_clear_at(area, clear.center()));
         // Poza przyciskiem (np. przy lupce) nie ma trafienia.
         assert!(!launcher_search_clear_at(
             area,
-            &theme,
-            &text,
-            Point::new(r.search.x() + 24.0, r.search.center().y),
+            Point::new(search.x() + 24.0, search.center().y),
         ));
     }
 
@@ -6855,7 +8974,7 @@ mod tests {
         assert_ne!(hover, 0, "indeks w pełnej liście musi różnić się od 0");
 
         // Kafel pod kursorem (lewy górny) to właśnie Terminal…
-        let r = launcher_rects(area(), &theme, &text);
+        let r = launcher_rects(area(), &theme, &text, &launcher.chips(&apps));
         let p = Point::new(r.content.x() + 5.0, r.content.y() + 5.0);
         let hit = launcher_app_at(&apps, &launcher, area(), &theme, &text, p).unwrap();
         assert_eq!(hit, hover);
@@ -6880,7 +8999,7 @@ mod tests {
                 hover: None,
                 ..Launcher::default()
             };
-            let r = launcher_rects(area(), &theme, &text);
+            let r = launcher_rects(area(), &theme, &text, &launcher.chips(&apps));
             // Punkt wnętrza znanej pozycji (pierwszy kafel/wiersz, albo środek wybranej karty).
             let (p, expected) = match view {
                 LauncherView::Grid | LauncherView::List => {
@@ -7340,7 +9459,7 @@ mod tests {
         let text = TextEngine::system();
         let area = Rect::from_xywh(100.0, 60.0, LAUNCHER_W, LAUNCHER_H);
         let apps = App::sample();
-        let content = launcher_rects(area, &theme, &text).content;
+        let content = launcher_rects(area, &theme, &text, &Launcher::new().chips(&apps)).content;
         let probe = Rect::from_xywh(content.x() + 8.0, content.y() + 8.0, 8.0, 8.0).center();
 
         let mut l = Launcher::new();
@@ -7559,7 +9678,7 @@ pub fn bar_rect(size: Size, thickness: f64, position: PanelPosition) -> Rect {
     }
 }
 
-/// Pływający pasek (wygląd macOS) — z marginesem od krawędzi ekranu.
+/// Pływający pasek (wygląd Floating) — z marginesem od krawędzi ekranu.
 pub fn floating_bar(size: Size, thickness: f64, position: PanelPosition) -> Rect {
     let inset = 8.0;
     match position {
@@ -7781,7 +9900,7 @@ pub fn paint_panel_vertical(
     look: PanelLook,
 ) {
     let t = ctx.theme;
-    let rounded = t.panel.round.unwrap_or(matches!(look, PanelLook::MacOs));
+    let rounded = t.panel.round.unwrap_or(matches!(look, PanelLook::Floating));
     let bar_bg = t.panel.color.unwrap_or(t.colors.headerbar_bg);
     let bar_bg = match t.panel.opacity {
         Some(opacity) => bar_bg.with_alpha(bar_bg.a * opacity.clamp(0.0, 1.0)),
@@ -7870,9 +9989,14 @@ pub fn paint_panel_vertical(
         }
     }
 
-    // Okna — tylko ikony.
-    for (r, task) in task_rects_v(rect, t, panel).iter().zip(panel.tasks.iter()) {
-        paint_task_button(ctx, *r, task, true, hover.is_hovered(*r));
+    // Okna — tylko ikony (na pionowym pasku bez grupowania).
+    for (index, (r, task)) in task_rects_v(rect, t, panel)
+        .iter()
+        .zip(panel.tasks.iter())
+        .enumerate()
+    {
+        let group = TaskGroup::solo(index, task);
+        paint_task_button(ctx, *r, task, &group, true, hover.is_hovered(*r));
     }
 
     // Tray (w pionie tylko ikony — nazwa się nie mieści).
@@ -8078,7 +10202,8 @@ pub fn task_rects_at(
     if position.is_vertical() {
         task_rects_v(bar, theme, state)
     } else {
-        task_rects(bar, theme, text, &state.tasks)
+        let clock = clock_rect(bar, theme, text, state);
+        task_rects(bar, theme, text, &state.tasks, clock)
     }
 }
 
@@ -8099,7 +10224,8 @@ pub fn task_at_at(
             .iter()
             .position(|r| r.contains(p))
     } else {
-        task_at(bar, theme, text, &state.tasks, p)
+        let clock = clock_rect(bar, theme, text, state);
+        task_at(bar, theme, text, &state.tasks, clock, p)
     }
 }
 
@@ -8413,6 +10539,8 @@ pub fn tray_context_rect_at(
 #[cfg(test)]
 mod panel_edge_tests {
     use super::*;
+    use crate::network::Security;
+    use libluna_render::{DrawCommand, Scene};
 
     #[test]
     fn bar_sits_on_the_chosen_edge() {
@@ -8588,6 +10716,80 @@ mod panel_edge_tests {
         }
     }
 
+    /// Długie SSID nie mogą wjeżdżać pod etykiety po prawej stronie popupu wi-fi.
+    ///
+    /// Long SSIDs must not run under the right-aligned labels of the Wi-Fi popup.
+    #[test]
+    fn wifi_popup_long_ssid_does_not_overlap_statuses() {
+        let theme = Theme::dark();
+        let text = TextEngine::none();
+        let net = |ssid: &str, signal: u8| WifiNetwork {
+            ssid: ssid.to_owned(),
+            signal,
+            security: Security::Wpa2,
+            active: false,
+            device: "dev".to_owned(),
+            device_name: "wlan0".to_owned(),
+            ap_path: "ap".to_owned(),
+            frequency: 5220,
+            known: false,
+        };
+        let networks = vec![
+            net("Orange_Swiatlowod_A918", 84),
+            net("FH_LG6121F_5G_A33E70", 70),
+        ];
+        let rect = Rect::from_xywh(20.0, 40.0, 300.0, 260.0);
+        let mut scene = Scene::new();
+        {
+            let mut ctx = PaintCtx::new(&mut scene, &theme, &text);
+            paint_wifi_popup(
+                &mut ctx,
+                rect,
+                true,
+                Some("FH_LG6121F_5G_A33E70_BARDZO_DLUGI"),
+                &networks,
+                &Hover::new(),
+            );
+        }
+
+        // Prostokąty napisów w przybliżeniu wiersza (linia bazowa `origin.y`).
+        //
+        // Bounding boxes of the text runs, approximated around the baseline.
+        let runs: Vec<(f64, f64, f64, f64)> = scene
+            .commands()
+            .iter()
+            .filter_map(|command| match command {
+                DrawCommand::Text(run) => {
+                    let width = text.measure(&run.text, run.size, run.weight).width;
+                    Some((
+                        run.origin.x,
+                        run.origin.y - run.size,
+                        run.origin.x + width,
+                        run.origin.y,
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(runs.len() >= 3, "popup powinien mieć kilka napisów");
+
+        for (i, a) in runs.iter().enumerate() {
+            for b in runs.iter().skip(i + 1) {
+                // Tylko napisy w tym samym wierszu (wspólna linia bazowa).
+                //
+                // Only labels sharing a baseline (same row).
+                if (a.3 - b.3).abs() > 0.5 {
+                    continue;
+                }
+                let overlap = a.2.min(b.2) - a.0.max(b.0);
+                assert!(
+                    overlap <= 0.5,
+                    "napisy zachodzą na siebie o {overlap:.1} px: {a:?} vs {b:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn vertical_tray_never_overlaps_clock() {
         let theme = Theme::light();
@@ -8613,5 +10815,46 @@ mod panel_edge_tests {
                 clock.bottom()
             );
         }
+    }
+
+    #[test]
+    fn quick_slider_values_follow_the_x_axis_even_outside_the_track() {
+        let theme = Theme::light();
+        let rect = Rect::from_xywh(0.0, 0.0, 360.0, 560.0);
+        let layout = quick_layout(rect, &theme);
+        let below = layout.volume.center().y + 80.0;
+        assert_eq!(
+            quick_volume_value(rect, &theme, Point::new(layout.volume.x() - 30.0, below)),
+            0
+        );
+        assert_eq!(
+            quick_volume_value(
+                rect,
+                &theme,
+                Point::new(layout.volume.right() + 30.0, below)
+            ),
+            100
+        );
+        let middle = quick_volume_value(rect, &theme, Point::new(layout.volume.center().x, below));
+        assert!((45..=55).contains(&middle), "{middle}");
+        assert_eq!(
+            quick_brightness_value(rect, &theme, Point::new(layout.brightness.x(), below)),
+            0
+        );
+    }
+
+    #[test]
+    fn volume_popup_level_tracks_x_outside_the_hit_rect() {
+        let theme = Theme::dark();
+        let bar = Rect::from_xywh(0.0, 0.0, 1280.0, THICKNESS);
+        let rect = volume_popup_rect(bar, &theme, 0);
+        assert_eq!(
+            volume_popup_level(rect, &theme, Point::new(rect.x() - 50.0, 0.0)),
+            0
+        );
+        assert_eq!(
+            volume_popup_level(rect, &theme, Point::new(rect.right() + 50.0, 0.0)),
+            100
+        );
     }
 }

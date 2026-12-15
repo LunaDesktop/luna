@@ -414,10 +414,7 @@ impl Daemon {
         let enabled = security::system_enabled();
         if enabled != self.enabled {
             self.enabled = enabled;
-            security::log_line(&format!(
-                "{} daemon enabled={enabled}",
-                security::now()
-            ));
+            security::log_line(&format!("{} daemon enabled={enabled}", security::now()));
         }
         if !enabled {
             self.suspend_tick();
@@ -557,9 +554,8 @@ impl Daemon {
 
     /// Stan „wyłączony”: czyści UI, zdejmuje egzekwowanie i zwalnia zamrożone procesy.
     fn suspend_tick(&mut self) {
-        let had_state = !self.activities.is_empty()
-            || !self.prompts.is_empty()
-            || !self.last_state.is_empty();
+        let had_state =
+            !self.activities.is_empty() || !self.prompts.is_empty() || !self.last_state.is_empty();
         self.activities.clear();
         self.prompts.clear();
         self.last_seen.clear();
@@ -621,13 +617,9 @@ impl Waiter {
         if let Some(dir) = security::runtime_dir() {
             if let Ok(path) = CString::new(dir.to_string_lossy().as_bytes()) {
                 // `save_atomic` zapisuje temp + rename, dlatego obserwujemy katalog.
-                let mask = libc::IN_CLOSE_WRITE
-                    | libc::IN_MOVED_TO
-                    | libc::IN_CREATE
-                    | libc::IN_MOVED_FROM
-                    | libc::IN_DELETE
-                    | libc::IN_MODIFY
-                    | libc::IN_ATTRIB;
+                // Tylko zapisy plików: bez `IN_ATTRIB`/`IN_MODIFY`, żeby własne
+                // `chmod`/odczyty daemona nie budziły go w kółko.
+                let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO;
                 unsafe {
                     libc::inotify_add_watch(inotify.as_raw_fd(), path.as_ptr(), mask);
                 }
@@ -675,9 +667,8 @@ impl Waiter {
         }
         let mut buffer = [0u8; 4096];
         loop {
-            let n = unsafe {
-                libc::read(fd, buffer.as_mut_ptr() as *mut libc::c_void, buffer.len())
-            };
+            let n =
+                unsafe { libc::read(fd, buffer.as_mut_ptr() as *mut libc::c_void, buffer.len()) };
             if n <= 0 {
                 break;
             }

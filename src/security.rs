@@ -26,7 +26,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use libluna_core::config::{config_file, save_atomic};
+use libluna_core::config::{config_file, save_atomic, save_atomic_private};
 
 pub mod enforce;
 
@@ -153,22 +153,31 @@ impl Snapshot {
 }
 
 /// Katalog stanu runtime (`$XDG_RUNTIME_DIR/luna-security`).
+///
+/// Brak prywatnego `XDG_RUNTIME_DIR` = brak katalogu stanu; nie tworzymy go
+/// w przewidywalnej ścieżce w `/tmp`.
 pub fn runtime_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let uid = unsafe { libc::getuid() };
-            std::env::temp_dir().join(format!("luna-security-{uid}"))
-        });
-    let dir = base.join("luna-security");
-    if std::fs::create_dir_all(&dir).is_err() {
+        .map(PathBuf::from)?;
+    let uid = unsafe { libc::getuid() };
+    if !libluna_core::runtime::is_private_dir_owned_by(&base, uid) {
         return None;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    let dir = base.join("luna-security");
+    // `set_permissions` generuje zdarzenie `IN_ATTRIB`. Gdyby wykonywać je przy
+    // każdym wywołaniu, daemon nasłuchujący własnego katalogu budziłby się
+    // bez przerwy (pętla `chmod → poll → tick → chmod` = 100% rdzenia).
+    // Dlatego prawa ustawiamy wyłącznie przy tworzeniu katalogu.
+    if !dir.is_dir() {
+        if std::fs::create_dir_all(&dir).is_err() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
     }
     Some(dir)
 }
@@ -220,7 +229,10 @@ pub fn system_enabled() -> bool {
 
 /// Zapisuje systemowy włącznik. Wymaga roota — wywoływane przez `luna-security set-enabled`.
 pub fn set_system_enabled(enabled: bool) -> io::Result<()> {
-    save_atomic(system_flag_path().as_path(), if enabled { "1\n" } else { "0\n" })
+    save_atomic(
+        system_flag_path().as_path(),
+        if enabled { "1\n" } else { "0\n" },
+    )
 }
 
 /// Znacznik modyfikacji pliku stanu (powłoka odświeża UI tylko po zmianie).
@@ -353,7 +365,7 @@ pub fn decide(prompt_id: &str, allow: bool) -> io::Result<()> {
         clean(prompt_id),
         if allow { "allow" } else { "deny" }
     ));
-    save_atomic(&path, &text)
+    save_atomic_private(&path, &text)
 }
 
 /// Decyzja zapisana przez daemona/CLI do przetworzenia.
@@ -854,7 +866,17 @@ pub fn scan_processes(map: &AppMap) -> Vec<Observation> {
         if is_ignored(&comm, &exe) {
             continue;
         }
-        let (app, display) = identify(map, &comm, &exe, &cmd);
+        let (mut app, display) = identify(map, &comm, &exe, &cmd);
+        // `is_trusted_app` ufa nazwom składników Luny — ale tylko wtedy, gdy
+        // executable naprawdę leży w zaufanym katalogu. Inaczej proces
+        // `/tmp/luna-shell` podszyłby się pod zaufany komponent.
+        if is_trusted_app(&app) && !is_ignored("", &exe) {
+            let base = Path::new(&exe)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "unknown".to_owned());
+            app = format!("exe:{}", base.to_ascii_lowercase());
+        }
         let mut mic = false;
         let mut camera = false;
         let mut remote = None;
@@ -952,7 +974,9 @@ fn socket_inode(target: &str) -> Option<u64> {
         .ok()
 }
 
-fn is_ignored(comm: &str, exe: &str) -> bool {
+fn is_ignored(_comm: &str, exe: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
     const IGNORED: &[&str] = &[
         "luna-security",
         "luna-shell",
@@ -976,10 +1000,29 @@ fn is_ignored(comm: &str, exe: &str) -> bool {
         "gnome-keyring",
         "xdg-permission-store",
     ];
-    IGNORED.iter().any(|n| comm.eq_ignore_ascii_case(n))
-        || exe.starts_with("/usr/local/bin/luna-")
-        || exe.starts_with("/usr/bin/luna-")
-        || exe.contains("/libexec/luna-")
+    if exe.is_empty() {
+        return false;
+    }
+    let Ok(real) = std::fs::canonicalize(exe) else {
+        return false;
+    };
+    let Some(name) = real.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Ok(metadata) = std::fs::metadata(&real) else {
+        return false;
+    };
+    if metadata.mode() & 0o022 != 0 {
+        return false;
+    }
+    let text = real.to_string_lossy();
+    let system = text.starts_with("/usr/bin/")
+        || text.starts_with("/usr/sbin/")
+        || text.starts_with("/usr/local/bin/")
+        || text.starts_with("/usr/lib/")
+        || text.starts_with("/usr/libexec/");
+    let user_luna = text.contains("/.local/bin/") && name.starts_with("luna-");
+    (system && IGNORED.contains(&name)) || (name.starts_with("luna-") && (system || user_luna))
 }
 
 fn identify(map: &AppMap, comm: &str, exe: &str, cmd: &str) -> (String, String) {
@@ -1011,15 +1054,32 @@ fn identify(map: &AppMap, comm: &str, exe: &str, cmd: &str) -> (String, String) 
             return (key.to_owned(), name.to_owned());
         }
     }
-    let key = if comm.is_empty() {
+    let key = if !exe.is_empty() {
+        Path::new(exe)
+            .file_name()
+            .map(|name| name.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_else(|| "unknown".to_owned())
+    } else if !cmd.is_empty() {
+        Path::new(cmd)
+            .file_name()
+            .map(|name| name.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_else(|| "unknown".to_owned())
+    } else {
+        // Nigdy nie używamy `comm` jako klucza zaufania — można je podmienić.
         "unknown".to_owned()
-    } else {
-        comm.to_ascii_lowercase()
     };
-    let name = if comm.is_empty() {
-        key.clone()
+    let name = if !exe.is_empty() {
+        Path::new(exe)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Unknown".to_owned())
+    } else if !cmd.is_empty() {
+        Path::new(cmd)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Unknown".to_owned())
     } else {
-        comm.to_owned()
+        "Unknown".to_owned()
     };
     (key, name)
 }
@@ -1259,6 +1319,17 @@ mod tests {
             Snapshot::parse("activity\ttoo\tfew\nprompt\tx\n# komentarz"),
             Snapshot::default()
         );
+    }
+
+    #[test]
+    fn comm_cannot_spoof_app_identity() {
+        let map = AppMap {
+            by_bin: HashMap::new(),
+            by_name: HashMap::new(),
+        };
+        let (app, _) = identify(&map, "luna-shell", "/tmp/evil", "evil");
+        assert!(!is_trusted_app(&app), "comm nie może ufać procesowi");
+        assert_ne!(app, "luna-shell");
     }
 
     #[test]

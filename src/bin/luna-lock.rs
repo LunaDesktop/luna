@@ -107,12 +107,6 @@ impl Lock {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let result = luna::polkit::verify_password(&user, &password);
-            if std::env::var("LUNA_DEBUG").is_ok() {
-                eprintln!(
-                    "luna-lock: próba hasła len={} wynik={result:?}",
-                    password.chars().count()
-                );
-            }
             let _ = tx.send(result);
         });
         self.pending = Some(rx);
@@ -142,9 +136,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     set_locale(libluna_i18n::preferred_locale());
     libluna_i18n::load_catalogs_from_dirs();
 
-    let system_dark = std::env::var("LUNA_SYSTEM_DARK")
-        .map(|v| !v.is_empty() && v != "0")
-        .unwrap_or(false);
+    let system_dark = libluna_core::system_dark();
     let config = AppConfig::new("Luna Lock")
         .app_id("eu.luna.Lock")
         .layer(LayerConfig::lock_screen("luna-lock"))
@@ -295,9 +287,6 @@ fn handle_events(lock: &mut Lock, frame: &mut Frame, theme: &Theme) {
 }
 
 fn handle_key(lock: &mut Lock, frame: &mut Frame, key: &KeyEvent) {
-    if std::env::var("LUNA_DEBUG").is_ok() {
-        eprintln!("luna-lock: key keysym={:x} text={:?}", key.keysym, key.text);
-    }
     let ctrl = key.modifiers.ctrl;
     if ctrl && key.keysym == 0x61 {
         lock.entry.select_all();
@@ -315,9 +304,6 @@ fn handle_key(lock: &mut Lock, frame: &mut Frame, key: &KeyEvent) {
             if !plain.is_empty() {
                 lock.entry.insert_str(&plain);
                 lock.error = None;
-                if std::env::var("LUNA_DEBUG").is_ok() {
-                    eprintln!("luna-lock: wpisano {plain:?}");
-                }
                 return;
             }
         }
@@ -357,15 +343,21 @@ enum LockAttempt {
 fn instance_lock_path() -> std::path::PathBuf {
     let dir = std::env::var_os("XDG_RUNTIME_DIR")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("luna");
-    dir.join("lock.flock")
+        .unwrap_or_else(|| std::path::PathBuf::from("/nonexistent"));
+    dir.join("luna").join("lock.flock")
 }
 
 fn try_lock_at(path: &Path) -> LockAttempt {
+    use std::os::unix::fs::OpenOptionsExt;
+
     if let Some(parent) = path.parent() {
         if let Err(err) = std::fs::create_dir_all(parent) {
             return LockAttempt::Unavailable(err);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
     }
     let file = match std::fs::OpenOptions::new()
@@ -373,6 +365,9 @@ fn try_lock_at(path: &Path) -> LockAttempt {
         .truncate(false)
         .read(true)
         .write(true)
+        .mode(0o600)
+        // Linux: O_NOFOLLOW — nie podstawimy dowiązania w runtime.
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)
     {
         Ok(f) => f,

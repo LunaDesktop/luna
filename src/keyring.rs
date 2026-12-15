@@ -10,7 +10,7 @@
 //! z uprawnieniami `0600` (dostęp tylko dla użytkownika).
 
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -50,14 +50,27 @@ pub struct KeyringStore {
 impl KeyringStore {
     /// Otwiera istniejący plik magazynu lub tworzy nowy w domyślnej lokalizacji.
     pub fn default_store() -> Self {
-        let dir = if let Ok(data) = std::env::var("XDG_DATA_HOME") {
-            PathBuf::from(data).join("luna/keyrings")
+        let Some(dir) = (if let Ok(data) = std::env::var("XDG_DATA_HOME") {
+            Some(PathBuf::from(data).join("luna/keyrings"))
         } else if let Ok(home) = std::env::var("HOME") {
-            PathBuf::from(home).join(".local/share/luna/keyrings")
+            Some(PathBuf::from(home).join(".local/share/luna/keyrings"))
         } else {
-            PathBuf::from("/tmp/luna-keyrings")
+            // Brak HOME/XDG_DATA_HOME: nie zapisujemy sekretów w /tmp.
+            None
+        }) else {
+            return Self {
+                path: PathBuf::from("/nonexistent/luna-keyrings/default.keyring"),
+                items: Vec::new(),
+                next_id: 1,
+            };
         };
-        let _ = std::fs::create_dir_all(&dir);
+        if std::fs::create_dir_all(&dir).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            }
+        }
         let path = dir.join("default.keyring");
         Self::open_or_create(&path)
     }
@@ -66,75 +79,86 @@ impl KeyringStore {
         let mut items = Vec::new();
         let mut max_id: u64 = 0;
 
-        if let Ok(file) = File::open(path) {
-            let reader = BufReader::new(file);
-            let mut cur_id = String::new();
-            let mut cur_label = String::new();
-            let mut cur_type = "text/plain".to_owned();
-            let mut cur_secret = Vec::new();
-            let mut cur_attrs = HashMap::new();
-            let mut cur_created = 0u64;
-            let mut cur_modified = 0u64;
-            let mut in_item = false;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        // Linux: O_NOFOLLOW — magazyn nie może być dowiązaniem podstawionym przez
+        // inny proces tego użytkownika.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        if let Ok(file) = options.open(path) {
+            if file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+                let reader = BufReader::new(file);
+                let mut cur_id = String::new();
+                let mut cur_label = String::new();
+                let mut cur_type = "text/plain".to_owned();
+                let mut cur_secret = Vec::new();
+                let mut cur_attrs = HashMap::new();
+                let mut cur_created = 0u64;
+                let mut cur_modified = 0u64;
+                let mut in_item = false;
 
-            for line in reader.lines().flatten() {
-                let line = line.trim();
-                if line.starts_with("[item:") && line.ends_with(']') {
-                    if in_item && !cur_id.is_empty() {
-                        items.push(KeyringItem {
-                            id: cur_id.clone(),
-                            label: cur_label.clone(),
-                            attributes: cur_attrs.clone(),
-                            secret: cur_secret.clone(),
-                            content_type: cur_type.clone(),
-                            created: cur_created,
-                            modified: cur_modified,
-                        });
+                for line in reader.lines().flatten() {
+                    let line = line.trim();
+                    if line.starts_with("[item:") && line.ends_with(']') {
+                        if in_item && !cur_id.is_empty() {
+                            items.push(KeyringItem {
+                                id: cur_id.clone(),
+                                label: cur_label.clone(),
+                                attributes: cur_attrs.clone(),
+                                secret: cur_secret.clone(),
+                                content_type: cur_type.clone(),
+                                created: cur_created,
+                                modified: cur_modified,
+                            });
+                        }
+                        cur_id = line[6..line.len() - 1].trim().to_owned();
+                        if let Ok(num) = cur_id.parse::<u64>() {
+                            max_id = max_id.max(num);
+                        }
+                        cur_label.clear();
+                        cur_type = "text/plain".to_owned();
+                        cur_secret.clear();
+                        cur_attrs.clear();
+                        cur_created = 0;
+                        cur_modified = 0;
+                        in_item = true;
+                        continue;
                     }
-                    cur_id = line[6..line.len() - 1].trim().to_owned();
-                    if let Ok(num) = cur_id.parse::<u64>() {
-                        max_id = max_id.max(num);
+                    if !in_item {
+                        continue;
                     }
-                    cur_label.clear();
-                    cur_type = "text/plain".to_owned();
-                    cur_secret.clear();
-                    cur_attrs.clear();
-                    cur_created = 0;
-                    cur_modified = 0;
-                    in_item = true;
-                    continue;
-                }
-                if !in_item {
-                    continue;
-                }
-                if let Some((k, v)) = line.split_once('=') {
-                    let (k, v) = (k.trim(), v.trim());
-                    if k == "label" {
-                        cur_label = v.to_owned();
-                    } else if k == "content_type" {
-                        cur_type = v.to_owned();
-                    } else if k == "created" {
-                        cur_created = v.parse().unwrap_or(0);
-                    } else if k == "modified" {
-                        cur_modified = v.parse().unwrap_or(0);
-                    } else if k == "secret" {
-                        cur_secret = hex_decode(v);
-                    } else if let Some(attr_key) = k.strip_prefix("attr:") {
-                        cur_attrs.insert(attr_key.to_owned(), v.to_owned());
+                    if let Some((k, v)) = line.split_once('=') {
+                        let (k, v) = (k.trim(), v.trim());
+                        if k == "label" {
+                            cur_label = v.to_owned();
+                        } else if k == "content_type" {
+                            cur_type = v.to_owned();
+                        } else if k == "created" {
+                            cur_created = v.parse().unwrap_or(0);
+                        } else if k == "modified" {
+                            cur_modified = v.parse().unwrap_or(0);
+                        } else if k == "secret" {
+                            cur_secret = hex_decode(v);
+                        } else if let Some(attr_key) = k.strip_prefix("attr:") {
+                            cur_attrs.insert(attr_key.to_owned(), v.to_owned());
+                        }
                     }
                 }
-            }
 
-            if in_item && !cur_id.is_empty() {
-                items.push(KeyringItem {
-                    id: cur_id,
-                    label: cur_label,
-                    attributes: cur_attrs,
-                    secret: cur_secret,
-                    content_type: cur_type,
-                    created: cur_created,
-                    modified: cur_modified,
-                });
+                if in_item && !cur_id.is_empty() {
+                    items.push(KeyringItem {
+                        id: cur_id,
+                        label: cur_label,
+                        attributes: cur_attrs,
+                        secret: cur_secret,
+                        content_type: cur_type,
+                        created: cur_created,
+                        modified: cur_modified,
+                    });
+                }
             }
         }
 
@@ -147,20 +171,32 @@ impl KeyringStore {
 
     /// Zapisuje stan magazynu na dysk z restrykcyjnymi uprawnieniami `0600`.
     pub fn save(&self) -> std::io::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&self.path)?;
+        use std::os::unix::fs::OpenOptionsExt;
 
+        let parent = self
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        std::fs::create_dir_all(&parent)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600));
+            let _ = std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700));
         }
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let temporary = parent.join(format!(
+            ".default.keyring.tmp.{}.{stamp}",
+            std::process::id()
+        ));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        #[cfg(target_os = "linux")]
+        options.custom_flags(libc::O_NOFOLLOW);
+        let mut file = options.open(&temporary)?;
 
         writeln!(file, "# Luna Keyring — Secret Service Storage")?;
         for item in &self.items {
@@ -174,8 +210,9 @@ impl KeyringStore {
                 writeln!(file, "attr:{ak}={av}")?;
             }
         }
-        file.flush()?;
-        Ok(())
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, &self.path)
     }
 
     /// Dodaje nowy sekret lub zastępuje istniejący, gdy atrybuty są identyczne.

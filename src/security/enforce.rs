@@ -440,7 +440,10 @@ impl NetworkGuard {
         match mode {
             NetworkMode::Unavailable(reason) => {
                 if !desired.is_empty() && !self.warned {
-                    log_line(&format!("{} enforce network fallback reason={reason:?}", now()));
+                    log_line(&format!(
+                        "{} enforce network fallback reason={reason:?}",
+                        now()
+                    ));
                     self.warned = true;
                 }
                 self.unblock_all();
@@ -833,9 +836,12 @@ mod tests {
             stream(6, 10, Capability::Camera), // kamera dozwolona
             stream(7, 11, Capability::Microphone), // inny PID
             stream(8, 10, Capability::Microphone), // duplikat zdolności
-            stream(9, 20, Capability::Camera),    // zaufana powłoka
+            stream(9, 20, Capability::Camera), // zaufana powłoka
         ];
-        assert_eq!(capture_streams_to_destroy(&policy, &snapshot, &streams), vec![5, 8]);
+        assert_eq!(
+            capture_streams_to_destroy(&policy, &snapshot, &streams),
+            vec![5, 8]
+        );
     }
 
     #[test]

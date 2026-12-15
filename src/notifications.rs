@@ -13,6 +13,8 @@ use libluna_core::{config, Point, Rect, Theme};
 use libluna_render::TextEngine;
 use libluna_widgets::{paint_icon, IconName, PaintCtx};
 
+use crate::panel::ellipsize;
+
 /// Czas animacji wejścia/wyjścia (s).
 const SLIDE: f64 = 0.22;
 /// Odstęp powiadomień od krawędzi ekranu (żeby wyglądały jak karta w rogu).
@@ -481,18 +483,40 @@ impl Notifications {
             paint_icon(ctx, n.icon, inner, t.colors.accent.scale_alpha(a));
 
             let tx = icon.right() + pad;
+            // Tytuł nie może wchodzić pod nazwę aplikacji po prawej — przycinamy go
+            // do pozostałej szerokości (długie tytuły z D-Bus bywają bardzo szerokie).
+            let app_w = ctx
+                .text
+                .measure(&n.app, t.typography.caption.size, weight::NORMAL)
+                .width;
+            let title_max = (rect.right() - pad - tx - app_w - 8.0).max(0.0);
+            let title = ellipsize(
+                &n.title,
+                title_max,
+                t.typography.body.size,
+                weight::MEDIUM,
+                ctx.text,
+            );
             ctx.label_left(
                 tx,
                 rect.y() + 26.0,
-                &n.title,
+                &title,
                 t.typography.body.size,
                 weight::MEDIUM,
                 t.colors.text.scale_alpha(a),
             );
+            let body_max = (rect.right() - pad - tx).max(0.0);
+            let body = ellipsize(
+                &n.body,
+                body_max,
+                t.typography.caption.size,
+                weight::NORMAL,
+                ctx.text,
+            );
             ctx.label_left(
                 tx,
                 rect.y() + 48.0,
-                &n.body,
+                &body,
                 t.typography.caption.size,
                 weight::NORMAL,
                 t.colors.dim_text.scale_alpha(a),

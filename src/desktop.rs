@@ -273,12 +273,9 @@ pub fn open(entry: &DesktopEntry) {
             }
         }
         DesktopItemKind::Shortcut => {
-            if !spawn("gio", &[OsStr::new("launch"), entry.path.as_os_str()]) {
-                // Awaryjnie: uruchom pole `Exec` przez powłokę.
-                if let Some(exec) = crate::apps::desktop_exec(&entry.path) {
-                    let _ = Command::new("sh").arg("-c").arg(exec).spawn();
-                }
-            }
+            // Uruchamiaj przez GIO, które parsuje plik .desktop bez powłoki.
+            // Nie odtwarzaj fallbacku `sh -c`: Exec może zawierać niezaufane dane.
+            let _ = spawn("gio", &[OsStr::new("launch"), entry.path.as_os_str()]);
         }
         DesktopItemKind::File => {
             let _ = spawn("gio", &[OsStr::new("open"), entry.path.as_os_str()]);
@@ -401,6 +398,7 @@ mod tests {
     fn settings() -> DesktopSettings {
         DesktopSettings {
             folders: vec![],
+            per_output_folders: std::collections::BTreeMap::new(),
             icon_size: 64.0,
             grid: 100.0,
             labels: true,

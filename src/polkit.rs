@@ -5,10 +5,12 @@
 //! aktualizacje). Gdy wymagana jest autoryzacja, pokazuje okno z pytaniem o hasło,
 //! sprawdza je przez PAM i dopiero po sukcesie potwierdza cookie w `polkitd`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use libluna_core::style::weight;
 use libluna_core::{ButtonState, Color, Event, PointerButton, Rect};
@@ -30,15 +32,42 @@ pub struct AuthRequest {
 }
 
 /// Agent uwierzytelniania Polkit (interfejs D-Bus).
+///
+/// Żądania trzymamy w **kolejce**, a kanał zakończenia każdego z nich jest
+/// kluczowany po cookie. Pojedyncze pole „bieżące żądanie” gubiło równoległe
+/// prośby: drugie `BeginAuthentication` nadpisywało kanał pierwszego, więc
+/// zamknięcie jednego okna odblokowywało nie to żądanie, które trzeba. Efekt:
+/// oryginał wisiał w `polkitd`, a na ekranie pojawiało się kolejne okno
+/// „Uwierzytelnienie” i „Anuluj” nie kończyło operacji.
 pub struct PolkitAgent {
-    pub pending: Arc<Mutex<Option<AuthRequest>>>,
-    /// Kanał zakończenia bieżącego żądania.
+    /// Żądania czekające na wyświetlenie okna (kolejność zgłoszeń).
+    pub pending: Arc<Mutex<VecDeque<AuthRequest>>>,
+    /// Kanały zakończenia kluczowane po cookie — jedno żądanie, jeden kanał.
     ///
     /// `BeginAuthentication` **musi** trwać do sprawdzenia hasła i wysłania
     /// odpowiedzi przez `polkit-agent-helper-1`. `polkitd` usuwa sesję
     /// autoryzacji w chwili powrotu z tej metody, więc natychmiastowy `return`
     /// kończył się błędem `No session for cookie` przy każdej próbie.
-    pub done: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+    pub done: Arc<Mutex<HashMap<String, std::sync::mpsc::Sender<()>>>>,
+}
+
+impl PolkitAgent {
+    /// Bierze następne żądanie do wyświetlenia (FIFO).
+    pub fn next_request(&self) -> Option<AuthRequest> {
+        self.pending.lock().unwrap().pop_front()
+    }
+
+    /// Czy żądanie o danym cookie nadal czeka na obsługę (nie anulowano go).
+    pub fn is_active(&self, cookie: &str) -> bool {
+        self.done.lock().unwrap().contains_key(cookie)
+    }
+
+    /// Kończy obsługę żądania i odblokowuje `BeginAuthentication`.
+    pub fn complete(&self, cookie: &str) {
+        if let Some(done) = self.done.lock().unwrap().remove(cookie) {
+            let _ = done.send(());
+        }
+    }
 }
 
 #[zbus::interface(name = "org.freedesktop.PolicyKit1.AuthenticationAgent")]
@@ -72,23 +101,27 @@ impl PolkitAgent {
             user,
         };
 
-        // Zapisz kanał **przed** żądaniem — pętla UI bierze żądanie i po
-        // zamknięciu okna wysyła nim sygnał zakończenia.
+        // Kanał zapisujemy **przed** kolejką — pętla UI bierze żądanie i po
+        // zamknięciu okna kończy dokładnie ten wpis (po cookie).
         let (done_tx, done_rx) = std::sync::mpsc::channel();
-        *self.done.lock().unwrap() = Some(done_tx);
-        *self.pending.lock().unwrap() = Some(req);
+        self.done
+            .lock()
+            .unwrap()
+            .insert(req.cookie.clone(), done_tx);
+        self.pending.lock().unwrap().push_back(req);
 
         // Blokujemy metodę D-Bus do czasu zakończenia autoryzacji. Dzięki temu
         // `polkitd` nie skasuje sesji, zanim helper wyśle `AuthenticationAgentResponse`.
         let _ = done_rx.recv();
     }
 
-    fn cancel_authentication(&self, _cookie: String) {
-        *self.pending.lock().unwrap() = None;
-        // Nie blokujemy `BeginAuthentication` na zawsze, gdy żądanie zostało anulowane.
-        if let Some(done) = self.done.lock().unwrap().take() {
-            let _ = done.send(());
-        }
+    fn cancel_authentication(&self, cookie: String) {
+        // Usuwamy tylko to żądanie — pozostałe w kolejce mają własne okna.
+        self.pending
+            .lock()
+            .unwrap()
+            .retain(|req| req.cookie != cookie);
+        self.complete(&cookie);
     }
 }
 
@@ -267,6 +300,28 @@ fn user_from_uid(uid: u32) -> Option<String> {
     None
 }
 
+/// Sygnatura funkcji sprawdzającej hasło (musi dać się uruchomić w tle).
+type VerifyFn = dyn Fn(&str) -> Result<(), String> + Send + Sync;
+
+/// Uruchamia sprawdzanie hasła **poza wątkiem UI**.
+///
+/// PAM potrafi trwać kilka sekund (`pam_faillock`, blokady konta). Sprawdzanie
+/// w domknięciu klatki zamrażało okno i ignorowało „Anuluj”. Teraz wynik wraca
+/// kanałem, a pętla klatek tylko go odbiera.
+fn begin_verify(
+    verify: &Arc<VerifyFn>,
+    checking: &Arc<Mutex<Option<Receiver<Result<(), String>>>>>,
+    password: &str,
+) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let verify = Arc::clone(verify);
+    let password = password.to_owned();
+    std::thread::spawn(move || {
+        let _ = tx.send(verify(&password));
+    });
+    *checking.lock().unwrap() = Some(rx);
+}
+
 /// Wyświetla graficzne okno autoryzacji Luny i zwraca podane hasło, gdy użytkownik
 /// kliknie "Uwierzytelnij".
 ///
@@ -276,13 +331,18 @@ fn user_from_uid(uid: u32) -> Option<String> {
 /// konkretny powód (złe hasło, blokada konta), zamiast zamykać się po pierwszej próbie.
 pub fn show_dialog<F>(req: &AuthRequest, verify: F) -> Option<String>
 where
-    F: Fn(&str) -> Result<(), String> + 'static,
+    F: Fn(&str) -> Result<(), String> + Send + Sync + 'static,
 {
     let cfg = AppConfig::new(tr("Authentication"))
         .app_id("eu.paganlinux.Luna.Polkit")
         .initial_size(440, 260);
 
+    let verify: Arc<VerifyFn> = Arc::new(verify);
     let mut password = String::new();
+    // Hasło przekazane do sprawdzenia — pole czyścimy dopiero po błędzie.
+    let mut submitted = String::new();
+    // Wynik weryfikacji z wątku tła (`None` = nic nie trwa).
+    let checking: Arc<Mutex<Option<Receiver<Result<(), String>>>>> = Arc::new(Mutex::new(None));
     let authenticated_password: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let auth_result = Arc::clone(&authenticated_password);
     let mut error_msg: Option<String> = None;
@@ -311,36 +371,73 @@ where
             Rect::from_xywh(w - pad - 2.0 * btn_w - 12.0, h - pad - btn_h, btn_w, btn_h);
         let auth_rect = Rect::from_xywh(w - pad - btn_w, h - pad - btn_h, btn_w, btn_h);
 
+        // Wynik sprawdzania hasła z wątku tła (PAM nie blokuje już UI).
+        let verified = {
+            let mut slot = checking.lock().unwrap();
+            match slot.as_ref().map(|rx| rx.try_recv()) {
+                Some(Ok(Ok(()))) => {
+                    *slot = None;
+                    Some(Ok(()))
+                }
+                Some(Ok(Err(message))) => {
+                    *slot = None;
+                    Some(Err(message))
+                }
+                Some(Err(TryRecvError::Empty)) => None,
+                Some(Err(TryRecvError::Disconnected)) => {
+                    *slot = None;
+                    Some(Err(tr("Authentication failed.")))
+                }
+                None => None,
+            }
+        };
+        if let Some(result) = verified {
+            match result {
+                Ok(()) => {
+                    *auth_result.lock().unwrap() = Some(std::mem::take(&mut submitted));
+                    frame.close();
+                    return;
+                }
+                Err(message) => {
+                    error_msg = Some(message);
+                    password.clear();
+                }
+            }
+        }
+        let busy = checking.lock().unwrap().is_some();
+
         for ev in frame.events {
             match ev {
                 Event::Key(ke) if ke.state == ButtonState::Pressed => {
                     match ke.keysym {
                         0xff1b => {
-                            // Esc — Anuluj
+                            // Esc — Anuluj (działa także w trakcie sprawdzania hasła).
                             frame.close();
                             return;
                         }
                         0xff08 => {
                             // BackSpace
-                            password.pop();
+                            if !busy {
+                                password.pop();
+                            }
                         }
                         0xff0d | 0xff8d => {
                             // Enter — Uwierzytelnij
-                            match verify(&password) {
-                                Ok(()) => {
-                                    *auth_result.lock().unwrap() = Some(password.clone());
-                                    frame.close();
-                                    return;
-                                }
-                                Err(message) => {
-                                    error_msg = Some(message);
-                                    password.clear();
+                            if !busy {
+                                if password.is_empty() {
+                                    error_msg = Some(tr("Enter password…"));
+                                } else {
+                                    submitted = password.clone();
+                                    error_msg = None;
+                                    begin_verify(&verify, &checking, &submitted);
                                 }
                             }
                         }
                         _ => {
-                            if let Some(c) = char_from_keysym(ke.keysym) {
-                                password.push(c);
+                            if !busy {
+                                if let Some(c) = char_from_keysym(ke.keysym) {
+                                    password.push(c);
+                                }
                             }
                         }
                     }
@@ -351,17 +448,13 @@ where
                     if cancel_rect.contains(pe.position) {
                         frame.close();
                         return;
-                    } else if auth_rect.contains(pe.position) {
-                        match verify(&password) {
-                            Ok(()) => {
-                                *auth_result.lock().unwrap() = Some(password.clone());
-                                frame.close();
-                                return;
-                            }
-                            Err(message) => {
-                                error_msg = Some(message);
-                                password.clear();
-                            }
+                    } else if auth_rect.contains(pe.position) && !busy {
+                        if password.is_empty() {
+                            error_msg = Some(tr("Enter password…"));
+                        } else {
+                            submitted = password.clone();
+                            error_msg = None;
+                            begin_verify(&verify, &checking, &submitted);
                         }
                     }
                 }
@@ -445,7 +538,7 @@ where
             );
         }
 
-        // Komunikat błędu (jeśli wystąpił)
+        // Komunikat błędu albo stan „sprawdzam hasło”
         if let Some(err) = &error_msg {
             ctx.label_left(
                 pad,
@@ -454,6 +547,15 @@ where
                 theme.typography.caption.size,
                 weight::MEDIUM,
                 Color::from_rgba8(0xe0, 0x40, 0x40, 0xff),
+            );
+        } else if busy {
+            ctx.label_left(
+                pad,
+                input_rect.bottom() + 14.0,
+                &tr("Checking…"),
+                theme.typography.caption.size,
+                weight::NORMAL,
+                theme.colors.dim_text,
             );
         }
 
@@ -471,19 +573,29 @@ where
             theme.colors.text,
         );
 
-        // Przycisk Uwierzytelnij
+        // Przycisk Uwierzytelnij (wyszarzony, gdy hasło jest sprawdzane)
+        let (auth_fill, auth_fg) = if busy {
+            (theme.colors.shade, theme.colors.dim_text)
+        } else {
+            (theme.colors.accent, theme.colors.accent_fg)
+        };
         ctx.scene
-            .fill_rounded_rect(auth_rect, theme.radius.small, theme.colors.accent);
+            .fill_rounded_rect(auth_rect, theme.radius.small, auth_fill);
         ctx.label_center(
             auth_rect.center().x,
             auth_rect.center().y,
             &tr("Authenticate"),
             theme.typography.body.size,
             weight::MEDIUM,
-            theme.colors.accent_fg,
+            auth_fg,
         );
 
-        frame.request_frame();
+        // Czekamy na wynik z wątku tła — budzimy pętlę co 50 ms zamiast 60 Hz.
+        if checking.lock().unwrap().is_some() {
+            frame.request_frame_after(Duration::from_millis(50));
+        } else {
+            frame.request_frame();
+        }
     });
 
     let res = authenticated_password.lock().unwrap().clone();
@@ -512,8 +624,9 @@ mod tests {
 
     #[test]
     fn begin_authentication_waits_for_dialog_completion() {
-        let pending: Arc<Mutex<Option<AuthRequest>>> = Arc::new(Mutex::new(None));
-        let done: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>> = Arc::new(Mutex::new(None));
+        let pending: Arc<Mutex<VecDeque<AuthRequest>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let done: Arc<Mutex<HashMap<String, std::sync::mpsc::Sender<()>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let agent = PolkitAgent {
             pending: Arc::clone(&pending),
             done: Arc::clone(&done),
@@ -532,21 +645,88 @@ mod tests {
 
         // `polkitd` usuwa sesję, gdy ta metoda wróci — musi więc czekać na UI.
         for _ in 0..200 {
-            if pending.lock().unwrap().is_some() {
+            if pending.lock().unwrap().front().is_some() {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(pending.lock().unwrap().is_some(), "żądanie czeka na UI");
+        assert!(
+            pending.lock().unwrap().front().is_some(),
+            "żądanie czeka na UI"
+        );
         assert!(
             !handle.is_finished(),
             "BeginAuthentication nie może wrócić przed autoryzacją"
         );
 
         // Symulacja zamknięcia okna przez pętlę UI.
-        pending.lock().unwrap().take();
-        done.lock().unwrap().take().unwrap().send(()).unwrap();
+        let cookie = pending
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("żądanie w kolejce")
+            .cookie;
+        done.lock()
+            .unwrap()
+            .remove(&cookie)
+            .expect("kanał żądania")
+            .send(())
+            .unwrap();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn concurrent_requests_complete_independently() {
+        // Dwa równoległe żądania nie mogą nadpisywać swoich kanałów zakończenia.
+        let pending: Arc<Mutex<VecDeque<AuthRequest>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let done: Arc<Mutex<HashMap<String, std::sync::mpsc::Sender<()>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        let spawn_request = |cookie: &'static str| {
+            let agent = PolkitAgent {
+                pending: Arc::clone(&pending),
+                done: Arc::clone(&done),
+            };
+            std::thread::spawn(move || {
+                agent.begin_authentication(
+                    "org.example.test".to_owned(),
+                    String::new(),
+                    String::new(),
+                    HashMap::new(),
+                    cookie.to_owned(),
+                    Vec::new(),
+                )
+            })
+        };
+
+        let first = spawn_request("cookie-a");
+        let second = spawn_request("cookie-b");
+
+        for _ in 0..200 {
+            if pending.lock().unwrap().len() == 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(pending.lock().unwrap().len(), 2, "oba żądania czekają");
+
+        // Kończymy tylko pierwsze — drugie musi nadal czekać.
+        done.lock()
+            .unwrap()
+            .remove("cookie-a")
+            .expect("kanał A")
+            .send(())
+            .unwrap();
+        first.join().unwrap();
+        assert!(!second.is_finished(), "drugie żądanie nadal czeka");
+
+        done.lock()
+            .unwrap()
+            .remove("cookie-b")
+            .expect("kanał B")
+            .send(())
+            .unwrap();
+        second.join().unwrap();
     }
 
     #[test]

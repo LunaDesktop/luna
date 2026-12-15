@@ -68,9 +68,26 @@ pub fn validate_password(password: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Zwraca zaufaną, bezwzględną ścieżkę programu systemowego.
+///
+/// Nie używamy `PATH`: helper działa jako root, więc `chpasswd`/`useradd`
+/// muszą być root-owned i niepodmienialne przez użytkownika.
+fn trusted_program(name: &str) -> Result<String, String> {
+    libluna_core::trusted::trusted_program(name)
+        .map(|path| path.display().to_string())
+        .ok_or_else(|| {
+            format!(
+                "brak zaufanego programu {name} (oczekiwano root-owned w /usr/bin lub /usr/sbin)"
+            )
+        })
+}
+
 /// Czy proces działa jako root (`id -u` == 0).
 pub fn is_root() -> bool {
-    Command::new("id")
+    let Ok(id) = trusted_program("id") else {
+        return false;
+    };
+    Command::new(id)
         .arg("-u")
         .output()
         .ok()
@@ -116,7 +133,8 @@ fn run(program: &str, args: &[&str], input: Option<&str>) -> Result<(), String> 
 pub fn set_password(login: &str, password: &str) -> Result<(), String> {
     validate_login(login)?;
     validate_password(password)?;
-    run("chpasswd", &[], Some(&format!("{login}:{password}\n")))
+    let chpasswd = trusted_program("chpasswd")?;
+    run(&chpasswd, &[], Some(&format!("{login}:{password}\n")))
 }
 
 /// Tworzy konto z katalogiem domowym i powłoką, potem ustawia hasło.
@@ -136,12 +154,15 @@ pub fn add_user(login: &str, full_name: &str, password: &str) -> Result<(), Stri
     }
     args.push("--");
     args.push(login);
-    if let Err(err) = run("useradd", &args, None) {
+    let useradd = trusted_program("useradd")?;
+    if let Err(err) = run(&useradd, &args, None) {
         return Err(err);
     }
     if let Err(err) = set_password(login, password) {
         // Nie zostawiamy konta bez hasła.
-        let _ = run("userdel", &["-r", "--", login], None);
+        if let Ok(userdel) = trusted_program("userdel") {
+            let _ = run(&userdel, &["-r", "--", login], None);
+        }
         return Err(format!("{err} (konto zostało usunięte)"));
     }
     Ok(())

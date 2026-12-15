@@ -110,6 +110,7 @@ mod tests {
             icon: IconName::App,
             theme_icon: None,
             name: key.to_owned(),
+            description: None,
             category: "System".to_owned(),
             categories: vec!["System".to_owned()],
             exec: None,

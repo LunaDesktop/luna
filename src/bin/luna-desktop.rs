@@ -14,6 +14,8 @@
 //!
 //! Uruchom: `cargo run -p luna --bin luna-desktop`.
 
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use libluna_core::desktop::{self, DesktopEntry, DesktopItemKind, DesktopSettings};
@@ -55,6 +57,7 @@ enum MenuAction {
     Trash,
     NewFolder,
     Refresh,
+    RestoreHidden,
 }
 
 /// Trwające wciśnięcie przycisku na ikonie.
@@ -67,10 +70,18 @@ struct Press {
 }
 
 struct DesktopApp {
+    /// Indeks monitora tej instancji (z `LUNA_OUTPUT`); wybiera foldery i pozycje.
+    ///
+    /// Monitor index for this instance (from `LUNA_OUTPUT`); selects folders and positions.
+    output: usize,
     settings: DesktopSettings,
     /// Położenie paska (góra/dół/lewo/prawo) — ikony nie mogą wchodziç pod panel.
     panel: PanelSettings,
     positions: desktop::DesktopPositions,
+    /// Ikony ukryte tylko na tym monitorze (`hide:<ścieżka>` w pliku stanu).
+    ///
+    /// Entries hidden on this monitor only.
+    hidden: BTreeSet<PathBuf>,
     entries: Vec<DesktopEntry>,
     next_scan: Instant,
     /// Ostatnia znana modyfikacja `desktop.conf` (zmiany z Ustawień).
@@ -89,9 +100,19 @@ struct DesktopApp {
 
 impl DesktopApp {
     fn new() -> Self {
+        // Sesja uruchamia po jednej instancji pulpitu na monitor (`LUNA_OUTPUT`).
+        //
+        // The session launches one desktop instance per monitor (`LUNA_OUTPUT`).
+        let output = std::env::var("LUNA_OUTPUT")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
         let settings = DesktopSettings::load();
+        let state = desktop::load_state_for(output);
         Self {
-            positions: desktop::load_positions(),
+            positions: state.positions,
+            hidden: state.hidden,
+            output,
             settings,
             panel: PanelSettings::load(),
             entries: Vec::new(),
@@ -139,31 +160,68 @@ impl DesktopApp {
         (needed_rows as f64 * grid - area.height()).max(0.0)
     }
 
+    /// Katalogi widoczne na tym monitorze (własne `folder@N` albo lista globalna).
+    fn folders(&self) -> &[std::path::PathBuf] {
+        self.settings.folders_for(self.output)
+    }
+
     fn rescan(&mut self) {
         // Domyślny katalog pulpitu może jeszcze nie istnieć (świeże konto) —
         // tworzymy go, żeby „Dodaj do pulpitu” i upuszczanie plików miały cel.
-        if let Some(first) = self.settings.folders.first() {
+        if let Some(first) = self.folders().first().cloned() {
             if !first.is_dir() {
-                let _ = std::fs::create_dir_all(first);
+                let _ = std::fs::create_dir_all(&first);
             }
         }
         let stamp = settings_stamp();
         if stamp != self.settings_stamp {
             // Zmiana z Ustawień: przeładuj katalogi, rozmiar ikon i pozycje.
             self.settings = DesktopSettings::load();
-            self.positions = desktop::load_positions();
+            let state = desktop::load_state_for(self.output);
+            self.positions = state.positions;
+            self.hidden = state.hidden;
             self.settings_stamp = stamp;
         }
         // Położenie panelu może się zmienić bez restartu pulpitu.
         self.panel = PanelSettings::load();
-        self.entries = desktop::scan(&self.settings.folders);
+        let folders = self.folders().to_vec();
+        self.entries = desktop::scan(&folders)
+            .into_iter()
+            .filter(|entry| !self.hidden.contains(&entry.path))
+            .collect();
         self.next_scan = Instant::now() + RESCAN_EVERY;
     }
 
     fn save_positions(&mut self) {
-        if desktop::save(&self.settings, &self.positions).is_ok() {
-            self.settings_stamp = settings_stamp();
-        }
+        // Osobny plik na monitor — instancje nie nadpisują sobie układu.
+        //
+        // A per-monitor file, so instances never clobber each other's layout.
+        let state = desktop::DesktopState {
+            positions: self.positions.clone(),
+            hidden: self.hidden.clone(),
+        };
+        let _ = desktop::save_state_for(self.output, &state);
+    }
+
+    /// Czy ikona pochodzi z katalogu widocznego też na innym monitorze?
+    ///
+    /// Wtedy „usuń” chowa ją lokalnie, zamiast kasowaæ wspólny plik.
+    ///
+    /// True when this entry's folder is also shown on another monitor; deleting
+    /// then hides it locally instead of trashing the shared file.
+    fn is_shared(&self, item: &view::Placed) -> bool {
+        let Some(parent) = item.entry.path.parent() else {
+            return false;
+        };
+        let count = monitor_count();
+        (0..count)
+            .filter(|output| *output != self.output)
+            .any(|output| {
+                self.settings
+                    .folders_for(output)
+                    .iter()
+                    .any(|folder| folder == parent)
+            })
     }
 
     fn open_at(&self, index: Option<usize>, placed: &[view::Placed]) {
@@ -187,7 +245,11 @@ impl DesktopApp {
                     });
                 }
                 rows.push(MenuRow {
-                    label: tr("Move to Trash"),
+                    label: if self.is_shared(item) {
+                        tr("Remove from This Desktop")
+                    } else {
+                        tr("Move to Trash")
+                    },
                     action: MenuAction::Trash,
                 });
             }
@@ -200,6 +262,12 @@ impl DesktopApp {
                     label: tr("Refresh"),
                     action: MenuAction::Refresh,
                 });
+                if !self.hidden.is_empty() {
+                    rows.push(MenuRow {
+                        label: tr("Restore Hidden Icons"),
+                        action: MenuAction::RestoreHidden,
+                    });
+                }
             }
         }
         Menu { at, target, rows }
@@ -218,17 +286,30 @@ impl DesktopApp {
             }
             MenuAction::Trash => {
                 if let Some(item) = target.and_then(|i| placed.get(i)) {
-                    let _ = view::trash(&item.entry.path);
-                    self.positions.remove(&item.entry.path);
+                    let path = item.entry.path.clone();
+                    if self.is_shared(item) {
+                        // Wspólny katalog: ukryj tylko na tym monitorze.
+                        //
+                        // Shared folder: hide on this monitor only.
+                        self.hidden.insert(path);
+                    } else {
+                        let _ = view::trash(&path);
+                        self.positions.remove(&path);
+                        self.hidden.remove(&path);
+                    }
                     self.save_positions();
                 }
             }
             MenuAction::NewFolder => {
-                if let Some(folder) = self.settings.folders.first().cloned() {
+                if let Some(folder) = self.folders().first().cloned() {
                     let _ = view::new_folder(&folder);
                 }
             }
             MenuAction::Refresh => {}
+            MenuAction::RestoreHidden => {
+                self.hidden.clear();
+                self.save_positions();
+            }
         }
         self.menu = None;
         self.rescan();
@@ -306,7 +387,7 @@ impl DesktopApp {
                 Event::DragLeave => self.drop_hint = None,
                 Event::Drop { paths, copy, .. } => {
                     self.drop_hint = None;
-                    if let Some(folder) = self.settings.folders.first().cloned() {
+                    if let Some(folder) = self.folders().first().cloned() {
                         if view::drop_paths(paths, &folder, *copy) > 0 {
                             self.rescan();
                         }
@@ -398,6 +479,19 @@ fn settings_stamp() -> Option<std::time::SystemTime> {
 
 fn distance(a: Point, b: Point) -> f64 {
     ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt()
+}
+
+/// Liczba monitorów zgłoszona przez Selene (`luna-outputs`); 1 gdy brak markera.
+///
+/// Monitor count from Selene's `luna-outputs` marker, falling back to 1.
+fn monitor_count() -> usize {
+    let dir = std::env::var_os("SELENE_MARKER_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from));
+    dir.and_then(|dir| std::fs::read_to_string(dir.join("luna-outputs")).ok())
+        .and_then(|text| text.trim().parse::<usize>().ok())
+        .filter(|count| *count > 0)
+        .unwrap_or(1)
 }
 
 fn menu_rect(menu: &Menu, size: Size, theme: &Theme, text: &TextEngine) -> Rect {
