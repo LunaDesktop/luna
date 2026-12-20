@@ -12,9 +12,11 @@
 ///   (przełączniki, dźwięk, jasność, media, akcje sesji i Ustawienia).
 /// - Klik w przełącznik **Wi-Fi** otwiera listę sieci (jedyne miejsce wyboru sieci).
 /// - Kliknięcie **poza** aktywnym panelem/launcherem lub naciśnięcie **Esc** zamyka go płynnie.
+use std::cell::RefCell;
 use std::error::Error;
 use std::process::Command;
-use std::time::Instant;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use libluna_core::civil::CivilDate;
 use libluna_core::clock_state::{self, ClockActivity};
@@ -22,7 +24,7 @@ use libluna_core::{
     ButtonState, Event, IconSettings, PanelLook, PanelPosition, PanelSettings, PointerButton, Rect,
     ThemePreference,
 };
-use libluna_i18n::date_format::DateFormat;
+use libluna_i18n::LunaI18n;
 use libluna_platform::{run, AppConfig, Frame, InputRegion, LayerConfig};
 use libluna_render::SoftwareRenderer;
 use libluna_widgets::{Hover, IconName, PaintCtx};
@@ -37,6 +39,7 @@ use luna::panel::{
     THICKNESS,
 };
 use luna::theme_schedule::ThemeSchedule;
+use luna_region::date_format::DateFormat;
 
 /// Wysokość powierzchni „chrome” (pasek + launcher + OSD/powiadomienia).
 const CHROME_H: u32 = 740;
@@ -64,11 +67,52 @@ enum SliderDrag {
     PopupVolume,
 }
 
+/// Po lokalnej zmianie suwaka przez chwilę nie nadpisujemy wartości odczytem
+/// z wątku odpytującego (`wpctl`/sysfs), dopóki nie potwierdzi nowej wartości.
+/// Eliminuje to „cofanie się” suwaka, gdy stary odczyt dotrze w trakcie ruchu.
+const LOCAL_SLIDER_HOLD: Duration = Duration::from_millis(3000);
+
+/// Ustawia głośność od razu w UI i wysyła zmianę do PipeWire w tle.
+fn local_volume(volume_pct: &mut u8, sync_until: &mut Option<Instant>, value: u8) {
+    let value = value.min(100);
+    luna::system::set_volume(value);
+    *volume_pct = value;
+    *sync_until = Some(Instant::now() + LOCAL_SLIDER_HOLD);
+}
+
+/// Zmienia głośność o `delta` punktów (kółko myszy / przyciski ±).
+fn nudge_volume(volume_pct: &mut u8, sync_until: &mut Option<Instant>, delta: i8) {
+    let next = (*volume_pct as i16 + delta as i16).clamp(0, 100) as u8;
+    local_volume(volume_pct, sync_until, next);
+}
+
+/// Ustawia jasność od razu w UI i zapisuje ją do sysfs.
+fn local_brightness(
+    brightness_state: &mut Option<u8>,
+    sync_until: &mut Option<Instant>,
+    value: u8,
+) {
+    if brightness_state.is_some() {
+        let value = value.min(100);
+        luna::system::set_brightness(value);
+        *brightness_state = Some(value);
+        *sync_until = Some(Instant::now() + LOCAL_SLIDER_HOLD);
+    }
+}
+
+/// Przełącza wyciszenie i chroni lokalny stan przed chwilowo nieaktualnym odczytem.
+fn local_mute(volume_muted: &mut bool, sync_until: &mut Option<Instant>) {
+    luna::system::toggle_mute();
+    *volume_muted = !*volume_muted;
+    *sync_until = Some(Instant::now() + LOCAL_SLIDER_HOLD);
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     // Język z Ustawień Luny (`~/.config/luna/locale.conf`) ma pierwszeństwo
-    // przed `LANG`; cała powłoka korzysta z jednego globalnego katalogu.
-    libluna_i18n::set_locale(libluna_i18n::preferred_locale());
-    libluna_i18n::load_catalogs_from_dirs();
+    // przed `LANG`; powłoka ma własną instancję i18n przekazywaną panelowi.
+    let i18n = Rc::new(RefCell::new(luna::i18n::from_config()));
+    let title = i18n.borrow().tr("Luna Shell").to_owned();
+    let poll_i18n = Rc::clone(&i18n);
     let system_dark = libluna_core::system_dark();
     // Położenie panelu jest znane przed utworzeniem powierzchni — warstwa musi
     // zarezerwować miejsce na właściwej krawędzi. Zmiana w Ustawieniach wymaga
@@ -83,7 +127,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         PanelPosition::Left => LayerConfig::left_chrome("luna-shell", THICKNESS as u32, CHROME_W),
         PanelPosition::Right => LayerConfig::right_chrome("luna-shell", THICKNESS as u32, CHROME_W),
     };
-    let cfg = AppConfig::new("Luna Shell")
+    let cfg = AppConfig::new(title)
+        .poll(move || poll_i18n.borrow_mut().poll_config())
         .app_id("eu.paganlinux.Luna.Shell")
         .layer(layer)
         .transparent(true)
@@ -91,18 +136,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         // Esc zamyka launcher/menu; nie może kończyć powłoki.
         .escape_to_exit(false);
 
-    let mut state = PanelState::sample();
+    let mut state = PanelState::sample_with_i18n(Rc::clone(&i18n));
     // Zdjęcie profilowe użytkownika (odświeżane co ~2 s; zero dekodowania na klatkę).
     let mut avatar_cache = panel::AvatarCache::new();
     let mut avatar_login = String::new();
     let mut avatar_checked: Option<Instant> = None;
     let desktop = luna::apps::scan();
     let mut apps = if desktop.is_empty() {
-        App::sample()
+        App::sample_with_i18n(Rc::clone(&i18n))
     } else {
-        App::from_desktop(&desktop)
+        App::from_desktop_with_i18n(&desktop, Rc::clone(&i18n))
     };
-    let mut launcher = Launcher::new();
+    let mut launcher = Launcher::with_i18n(Rc::clone(&i18n));
     // Przypięte i ostatnio używane aplikacje przetrwają przelogowanie.
     luna::launcher_conf::load_into(&mut launcher);
     // Monitor prywatności: stan czytamy z pliku runtime (daemon `luna-security`).
@@ -144,7 +189,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Diagnostyka (`LUNA_STATS=1`): zmiany otwartego popupu (launcher, sieć, dźwięk…).
     let mut logged_popup = ActivePopup::None;
 
-    let mut ui_language = libluna_i18n::locale().language().to_owned();
+    let mut ui_language = i18n.borrow().language_code().to_owned();
 
     // Data i kalendarz
     let mut cal_year = 2026i64;
@@ -170,13 +215,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Dźwięk
     let mut volume_pct: u8 = 80;
     let mut volume_muted = false;
+    // Do kiedy lokalna zmiana suwaka ma pierwszeństwo przed odczytem z tła.
+    let mut volume_sync_until: Option<Instant> = None;
     // Wyjścia audio — odświeżane przy otwarciu panelu dźwięku (wpctl potrafi trwać).
     let mut sound_sources: Vec<luna::equalizer::Device> = Vec::new();
 
     // Wi-Fi (lista sieci pobierana w tle — `nmcli` potrafi trwać sekundy).
     let wifi_scan = luna::network::WifiScan::spawn();
 
-    let mut osd = Osd::new(IconName::Volume, libluna_i18n::tr("Volume"), 0.0);
+    let mut osd = Osd::new(IconName::Volume, i18n.borrow().tr("Volume").to_owned(), 0.0);
     let mut notes = Notifications::new();
     notes.set_placement(load_placement());
     // Powiadomienia, których użytkownik jeszcze nie widział w centrum (kropka przy zegarze).
@@ -198,6 +245,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut tray_retry = Instant::now();
 
     let mut brightness_state: Option<u8> = None;
+    let mut brightness_sync_until: Option<Instant> = None;
     let mut battery_state: Option<luna::system::BatteryStatus> = None;
     let mut bluetooth_state: Option<(bool, usize)> = None;
     let mut audio_sink: Option<String> = None;
@@ -609,8 +657,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or(path);
                 let mut notification = Notification::new(
-                    libluna_i18n::tr("Screenshot"),
-                    libluna_i18n::tr("Screenshot saved"),
+                    i18n.borrow().tr("Screenshot").to_owned(),
+                    i18n.borrow().tr("Screenshot saved").to_owned(),
                     name,
                 )
                 .with_icon(IconName::Image);
@@ -635,24 +683,27 @@ fn main() -> Result<(), Box<dyn Error>> {
             for event in pending.drain(..) {
                 let (summary, body, icon) = match event {
                     RecordEvent::Started(path) => (
-                        libluna_i18n::tr("Recording started"),
+                        i18n.borrow().tr("Recording started").to_owned(),
                         file_name(&path),
                         IconName::Record,
                     ),
                     RecordEvent::Stopped(path) => (
-                        libluna_i18n::tr("Recording saved"),
+                        i18n.borrow().tr("Recording saved").to_owned(),
                         file_name(&path),
                         IconName::Video,
                     ),
                     RecordEvent::Error(message) => (
-                        libluna_i18n::tr("Recording failed"),
+                        i18n.borrow().tr("Recording failed").to_owned(),
                         message,
                         IconName::Info,
                     ),
                 };
-                let mut notification =
-                    Notification::new(libluna_i18n::tr("Screen recording"), summary, body)
-                        .with_icon(icon);
+                let mut notification = Notification::new(
+                    i18n.borrow().tr("Screen recording").to_owned(),
+                    summary,
+                    body,
+                )
+                .with_icon(icon);
                 notification.timeout = 4.0;
                 if dnd {
                     notification.closed = true;
@@ -722,7 +773,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 target_progress = 0.0;
             } else {
                 let outputs = selene_outputs();
-                let mut labels = vec![libluna_i18n::tr("Active screen")];
+                let mut labels = vec![i18n.borrow().tr("Active screen").to_owned()];
                 let mut actions = vec![panel::TaskMenuAction::ScreenshotActive];
                 for (index, (name, geometry)) in outputs.iter().enumerate() {
                     // `geometry` is "x,y WxH"; show the resolution next to the name.
@@ -737,9 +788,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                     labels.push(label);
                     actions.push(panel::TaskMenuAction::ScreenshotOutput(index));
                 }
-                labels.push(libluna_i18n::tr("All screens"));
+                labels.push(i18n.borrow().tr("All screens").to_owned());
                 actions.push(panel::TaskMenuAction::ScreenshotAll);
-                labels.push(libluna_i18n::tr("Region"));
+                labels.push(i18n.borrow().tr("Region").to_owned());
                 actions.push(panel::TaskMenuAction::ScreenshotRegion);
                 // Nagrywanie: jeden kafelek „Stop” albo trzy warianty startu.
                 // Ukryte do czasu ustabilizowania potoku (RECORDING_MENU_ENABLED).
@@ -748,16 +799,16 @@ fn main() -> Result<(), Box<dyn Error>> {
                 // pipeline is stable.
                 if RECORDING_MENU_ENABLED {
                     if record_info.is_some() {
-                        labels.push(libluna_i18n::tr("Stop recording"));
+                        labels.push(i18n.borrow().tr("Stop recording").to_owned());
                         actions.push(panel::TaskMenuAction::RecordStop);
                     } else {
-                        labels.push(libluna_i18n::tr("Record screen"));
+                        labels.push(i18n.borrow().tr("Record screen").to_owned());
                         actions.push(panel::TaskMenuAction::RecordStart);
-                        labels.push(libluna_i18n::tr("Record with audio"));
+                        labels.push(i18n.borrow().tr("Record with audio").to_owned());
                         actions.push(panel::TaskMenuAction::RecordStartAudio);
-                        labels.push(libluna_i18n::tr("Record region"));
+                        labels.push(i18n.borrow().tr("Record region").to_owned());
                         actions.push(panel::TaskMenuAction::RecordRegion);
-                        labels.push(libluna_i18n::tr("Record region with audio"));
+                        labels.push(i18n.borrow().tr("Record region with audio").to_owned());
                         actions.push(panel::TaskMenuAction::RecordRegionAudio);
                     }
                 }
@@ -778,12 +829,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
 
         // Język mógł zmienić się w Ustawieniach — odbuduj etykiety, które są cachowane.
-        let language = libluna_i18n::locale().language().to_owned();
+        let language = i18n.borrow().language_code().to_owned();
         if language != ui_language {
             ui_language = language;
             // Nazwy aplikacji pochodzą z `Name[lang]` w plikach `.desktop` —
             // po zmianie języka trzeba je wczytać ponownie.
-            if reload_apps(&mut apps, &mut launcher, true) {
+            if reload_apps(&mut apps, &mut launcher, true, &i18n) {
                 apps_stamp = luna::apps::stamp();
                 app_menu = None;
                 app_menu_hover = None;
@@ -798,7 +849,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             let stamp = luna::apps::stamp();
             if stamp != apps_stamp {
                 apps_stamp = stamp;
-                if reload_apps(&mut apps, &mut launcher, false) {
+                if reload_apps(&mut apps, &mut launcher, false, &i18n) {
                     app_menu = None;
                     app_menu_hover = None;
                     if stats {
@@ -816,7 +867,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             date_format_checked = Instant::now();
             date_format = DateFormat::load();
         }
-        let (clock, date, today_year, today_month, today_day) = now_clock_full(&date_format);
+        let (clock, date, today_year, today_month, today_day) =
+            now_clock_full(&date_format, &i18n.borrow());
         state.clock = clock;
         state.date = date;
 
@@ -852,13 +904,19 @@ fn main() -> Result<(), Box<dyn Error>> {
                     && timer.end_unix <= clock_now
                     && notified_timer_end != Some(timer.end_unix)
                 {
-                    let notification =
-                        Notification::new("Luna Clock", libluna_i18n::tr("Timer finished"), "")
-                            .with_icon(IconName::Clock);
+                    let notification = Notification::new(
+                        "Luna Clock",
+                        i18n.borrow().tr("Timer finished").to_owned(),
+                        "",
+                    )
+                    .with_icon(IconName::Clock);
                     if dnd {
                         notes.record(notification);
                     } else {
                         notes.push(notification);
+                    }
+                    if calendar::timer_sound_enabled() {
+                        libluna_core::sound::play_timer_alarm();
                     }
                     notified_timer_end = Some(timer.end_unix);
                 }
@@ -908,14 +966,31 @@ fn main() -> Result<(), Box<dyn Error>> {
         // Stan systemu
         if let Ok(sys) = system.lock() {
             state.user = sys.user.clone();
-            state.toggles = build_toggles(&sys);
-            brightness_state = sys.brightness;
+            state.toggles = build_toggles(&sys, &i18n.borrow());
             battery_state = sys.battery;
             bluetooth_state = sys.bluetooth;
             audio_sink = sys.audio_sink.clone();
+            let sync_now = Instant::now();
+            let dragging_volume = matches!(
+                slider_drag,
+                Some(SliderDrag::QuickVolume | SliderDrag::PopupVolume)
+            );
+            let dragging_brightness = matches!(slider_drag, Some(SliderDrag::QuickBrightness));
             if let Some((v, m)) = sys.volume {
-                volume_pct = v;
-                volume_muted = m;
+                let pending = volume_sync_until.is_some_and(|t| sync_now < t);
+                let matches_local = v == volume_pct && m == volume_muted;
+                if !dragging_volume && (!pending || matches_local) {
+                    volume_pct = v;
+                    volume_muted = m;
+                    volume_sync_until = None;
+                }
+            } else if !dragging_volume && volume_sync_until.is_some_and(|t| sync_now >= t) {
+                volume_sync_until = None;
+            }
+            let brightness_pending = brightness_sync_until.is_some_and(|t| sync_now < t);
+            if !dragging_brightness && (!brightness_pending || sys.brightness == brightness_state) {
+                brightness_state = sys.brightness;
+                brightness_sync_until = None;
             }
             if let Some(profile) = &sys.power_profile {
                 power_saver = profile == "power-saver";
@@ -978,10 +1053,23 @@ fn main() -> Result<(), Box<dyn Error>> {
         let (vseq, vvol) = volume.current();
         if let (Some(prev), Some((pct, muted))) = (vol_seq, vvol) {
             if vseq != prev {
-                volume_pct = pct;
-                volume_muted = muted;
-                osd.icon = IconName::Volume;
-                osd.show(luna::volume::label(muted), pct as f64 / 100.0);
+                let sync_now = Instant::now();
+                let dragging_volume = matches!(
+                    slider_drag,
+                    Some(SliderDrag::QuickVolume | SliderDrag::PopupVolume)
+                );
+                let pending = volume_sync_until.is_some_and(|t| sync_now < t);
+                let matches_local = pct == volume_pct && muted == volume_muted;
+                if !dragging_volume && (!pending || matches_local) {
+                    volume_pct = pct;
+                    volume_muted = muted;
+                    volume_sync_until = None;
+                    osd.icon = IconName::Volume;
+                    osd.show(
+                        luna::volume::label(&i18n.borrow(), muted),
+                        pct as f64 / 100.0,
+                    );
+                }
             }
         }
         vol_seq = Some(vseq);
@@ -993,7 +1081,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     osd.icon = IconName::Grid;
                     let frac = (state.current_ws + 1) as f64 / state.workspaces as f64;
                     osd.show(
-                        libluna_i18n::tr_args(
+                        i18n.borrow().tr_args(
                             "Workspace {n}",
                             &[("n", &(state.current_ws + 1).to_string())],
                         ),
@@ -1293,7 +1381,52 @@ fn main() -> Result<(), Box<dyn Error>> {
                         if is_vol_pill && dir != 0.0 {
                             // W górę (ujemne) → głośniej; w dół → ciszej.
                             let delta = if dir < 0.0 { 5 } else { -5 };
-                            volume_pct = luna::system::adjust_volume(volume_pct, delta);
+                            nudge_volume(&mut volume_pct, &mut volume_sync_until, delta);
+                        }
+
+                        // 3b) Kółko nad suwakami w Quick Panelu (góra = więcej, dół = mniej).
+                        if animating_popup == ActivePopup::Quick
+                            && target_progress > 0.0
+                            && vertical
+                            && se.dy != 0.0
+                        {
+                            let qrect =
+                                panel::quick_panel_rect_at(bar, panel_position, &frame.theme);
+                            let ql = panel::quick_layout(qrect, &frame.theme);
+                            let delta = if se.dy < 0.0 { 5 } else { -5 };
+                            if panel::quick_slider_hit_rect(ql.volume).contains(se.position) {
+                                nudge_volume(&mut volume_pct, &mut volume_sync_until, delta);
+                            } else if let Some(current) = brightness_state {
+                                if panel::quick_slider_hit_rect(ql.brightness).contains(se.position)
+                                {
+                                    let next = (current as i16 + delta as i16).clamp(0, 100) as u8;
+                                    local_brightness(
+                                        &mut brightness_state,
+                                        &mut brightness_sync_until,
+                                        next,
+                                    );
+                                }
+                            }
+                        }
+
+                        // 3c) Kółko nad suwakiem w popupie głośności.
+                        if animating_popup == ActivePopup::Volume
+                            && target_progress > 0.0
+                            && vertical
+                            && se.dy != 0.0
+                        {
+                            let vrect = panel::volume_popup_rect_at(
+                                bar,
+                                panel_position,
+                                &frame.theme,
+                                sound_sources.len(),
+                            );
+                            if panel::volume_popup_slider_rect(vrect, &frame.theme)
+                                .contains(se.position)
+                            {
+                                let delta = if se.dy < 0.0 { 5 } else { -5 };
+                                nudge_volume(&mut volume_pct, &mut volume_sync_until, delta);
+                            }
                         }
 
                         // 4) Kółko nad kropkami przestrzeni roboczych przełącza pulpit
@@ -1328,8 +1461,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                             let qrect =
                                 panel::quick_panel_rect_at(bar, panel_position, &frame.theme);
                             let value = panel::quick_volume_value(qrect, &frame.theme, *position);
-                            luna::system::set_volume(value);
-                            volume_pct = value;
+                            local_volume(&mut volume_pct, &mut volume_sync_until, value);
                         }
                         Some(SliderDrag::QuickBrightness)
                             if animating_popup == ActivePopup::Quick && target_progress > 0.0 =>
@@ -1338,10 +1470,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                                 panel::quick_panel_rect_at(bar, panel_position, &frame.theme);
                             let value =
                                 panel::quick_brightness_value(qrect, &frame.theme, *position);
-                            if brightness_state.is_some() {
-                                luna::system::set_brightness(value);
-                                brightness_state = Some(value);
-                            }
+                            local_brightness(
+                                &mut brightness_state,
+                                &mut brightness_sync_until,
+                                value,
+                            );
                         }
                         Some(SliderDrag::PopupVolume)
                             if animating_popup == ActivePopup::Volume && target_progress > 0.0 =>
@@ -1353,8 +1486,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                                 sound_sources.len(),
                             );
                             let value = panel::volume_popup_level(vrect, &frame.theme, *position);
-                            luna::system::set_volume(value);
-                            volume_pct = value;
+                            local_volume(&mut volume_pct, &mut volume_sync_until, value);
                         }
                         // Popup zamknięty w trakcie przeciągania — koniec gestu.
                         Some(_) => slider_drag = None,
@@ -1622,16 +1754,22 @@ fn main() -> Result<(), Box<dyn Error>> {
                                 let labels: Vec<String> = actions
                                     .iter()
                                     .map(|a| match a {
-                                        panel::TaskMenuAction::Show => libluna_i18n::tr("Show"),
-                                        panel::TaskMenuAction::Minimize => libluna_i18n::tr("Hide"),
+                                        panel::TaskMenuAction::Show => {
+                                            i18n.borrow().tr("Show").to_owned()
+                                        }
+                                        panel::TaskMenuAction::Minimize => {
+                                            i18n.borrow().tr("Hide").to_owned()
+                                        }
                                         panel::TaskMenuAction::Maximize => {
-                                            libluna_i18n::tr("Maximize")
+                                            i18n.borrow().tr("Maximize").to_owned()
                                         }
                                         panel::TaskMenuAction::Restore => {
-                                            libluna_i18n::tr("Restore")
+                                            i18n.borrow().tr("Restore").to_owned()
                                         }
-                                        panel::TaskMenuAction::Close => libluna_i18n::tr("Close"),
-                                        panel::TaskMenuAction::MoveTo(ws) => libluna_i18n::tr_args(
+                                        panel::TaskMenuAction::Close => {
+                                            i18n.borrow().tr("Close").to_owned()
+                                        }
+                                        panel::TaskMenuAction::MoveTo(ws) => i18n.borrow().tr_args(
                                             "Move to workspace {n}",
                                             &[("n", &(ws + 1).to_string())],
                                         ),
@@ -2022,19 +2160,24 @@ fn main() -> Result<(), Box<dyn Error>> {
                                             }
                                         }
                                         panel::QuickHit::Mute => {
-                                            luna::system::toggle_mute();
-                                            volume_muted = !volume_muted;
+                                            local_mute(&mut volume_muted, &mut volume_sync_until);
                                         }
                                         panel::QuickHit::Volume(v) => {
-                                            luna::system::set_volume(v);
-                                            volume_pct = v;
+                                            local_volume(
+                                                &mut volume_pct,
+                                                &mut volume_sync_until,
+                                                v,
+                                            );
                                             slider_drag = Some(SliderDrag::QuickVolume);
                                         }
                                         panel::QuickHit::Brightness(v) => {
                                             // Suwak jest aktywny tylko przy realnym podświetleniu.
                                             if brightness_state.is_some() {
-                                                luna::system::set_brightness(v);
-                                                brightness_state = Some(v);
+                                                local_brightness(
+                                                    &mut brightness_state,
+                                                    &mut brightness_sync_until,
+                                                    v,
+                                                );
                                                 slider_drag = Some(SliderDrag::QuickBrightness);
                                             }
                                         }
@@ -2112,6 +2255,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                                     text,
                                     &launcher.chips(&apps),
                                     pos,
+                                    &i18n.borrow(),
                                 ) {
                                     match hit {
                                         LauncherSidebarHit::Category(category) => {
@@ -2357,23 +2501,29 @@ fn main() -> Result<(), Box<dyn Error>> {
                                     slider_drag = None;
                                     match act {
                                         panel::VolumeAction::SetLevel(v) => {
-                                            luna::system::set_volume(v);
-                                            volume_pct = v;
+                                            local_volume(
+                                                &mut volume_pct,
+                                                &mut volume_sync_until,
+                                                v,
+                                            );
                                             slider_drag = Some(SliderDrag::PopupVolume);
                                         }
                                         panel::VolumeAction::StepDown => {
-                                            let v = volume_pct.saturating_sub(5);
-                                            luna::system::set_volume(v);
-                                            volume_pct = v;
+                                            nudge_volume(
+                                                &mut volume_pct,
+                                                &mut volume_sync_until,
+                                                -5,
+                                            );
                                         }
                                         panel::VolumeAction::StepUp => {
-                                            let v = (volume_pct + 5).min(100);
-                                            luna::system::set_volume(v);
-                                            volume_pct = v;
+                                            nudge_volume(
+                                                &mut volume_pct,
+                                                &mut volume_sync_until,
+                                                5,
+                                            );
                                         }
                                         panel::VolumeAction::ToggleMute => {
-                                            luna::system::toggle_mute();
-                                            volume_muted = !volume_muted;
+                                            local_mute(&mut volume_muted, &mut volume_sync_until);
                                         }
                                         panel::VolumeAction::SelectSource(index) => {
                                             if let Some(device) = sound_sources.get(index) {
@@ -2927,13 +3077,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         // Category-chip hover forces a repaint (the old view switcher is gone).
         let launcher_view_hover = if launcher_open {
             let chips = launcher.chips(&apps);
-            hp.and_then(|p| panel::launcher_sidebar_at(larea, theme, text, &chips, p))
-                .and_then(|hit| match hit {
-                    LauncherSidebarHit::Category(category) => {
-                        chips.iter().position(|candidate| *candidate == category)
-                    }
-                    _ => None,
-                })
+            hp.and_then(|p| {
+                panel::launcher_sidebar_at(larea, theme, text, &chips, p, &i18n.borrow())
+            })
+            .and_then(|hit| match hit {
+                LauncherSidebarHit::Category(category) => {
+                    chips.iter().position(|candidate| *candidate == category)
+                }
+                _ => None,
+            })
         } else {
             None
         };
@@ -3346,6 +3498,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         conn_ssid,
                         &wifi_scan.current(),
                         &hover,
+                        &i18n.borrow(),
                     );
                 }
                 ActivePopup::Calendar => {
@@ -3377,6 +3530,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         &calendar_events,
                         holiday_country.unwrap_or(""),
                         true,
+                        &i18n.borrow(),
                     );
                 }
                 ActivePopup::Notifications => {
@@ -3399,6 +3553,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         notes.history(),
                         dnd,
                         notify_hover,
+                        &i18n.borrow(),
                     );
                 }
                 ActivePopup::Volume => {
@@ -3428,6 +3583,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         &names,
                         active,
                         &hover,
+                        &i18n.borrow(),
                     );
                 }
                 ActivePopup::Quick => {
@@ -3484,7 +3640,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         battery: battery_state,
                         media: media_info,
                     };
-                    panel::paint_quick_panel(&mut ctx, cur, &data, &hover);
+                    panel::paint_quick_panel(&mut ctx, cur, &data, &hover, &i18n.borrow());
                 }
                 ActivePopup::TaskMenu => {
                     if let Some(menu) = &task_menu {
@@ -3521,6 +3677,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                                 &labels,
                                 &menu.actions,
                                 task_menu_hover,
+                                &i18n.borrow(),
                             );
                         } else {
                             let slide = (1.0 - anim_progress) * -8.0;
@@ -3583,7 +3740,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         if !popup_open {
             if let (Some(rect), Some(activity)) = (clock_widget_rect_now, clock_activity.as_ref()) {
-                clock_widget::paint(&mut ctx, rect, activity, clock_now, clock_widget_hover);
+                clock_widget::paint(
+                    &mut ctx,
+                    rect,
+                    activity,
+                    clock_now,
+                    clock_widget_hover,
+                    &i18n.borrow(),
+                );
             }
         }
         notes.paint(
@@ -3599,18 +3763,21 @@ fn main() -> Result<(), Box<dyn Error>> {
         // Modal zgody — rysowany jako ostatni, nad launcherem i powiadomieniami.
         if let Some(prompt) = security_snapshot.prompts.first() {
             let layout = panel::security_dialog_layout(size, &frame.theme);
-            let capability = libluna_i18n::tr(prompt.capability.label());
-            let message = match prompt.capability {
-                luna::security::Capability::Microphone => {
-                    libluna_i18n::tr_args("{app} is using the microphone", &[("app", &prompt.name)])
+            let capability = i18n.borrow().tr(prompt.capability.label()).to_owned();
+            let message = {
+                let i18n = i18n.borrow();
+                match prompt.capability {
+                    luna::security::Capability::Microphone => {
+                        i18n.tr_args("{app} is using the microphone", &[("app", &prompt.name)])
+                    }
+                    luna::security::Capability::Camera => {
+                        i18n.tr_args("{app} is using the camera", &[("app", &prompt.name)])
+                    }
+                    luna::security::Capability::Network => i18n.tr_args(
+                        "{app} wants to send data outside this computer",
+                        &[("app", &prompt.name)],
+                    ),
                 }
-                luna::security::Capability::Camera => {
-                    libluna_i18n::tr_args("{app} is using the camera", &[("app", &prompt.name)])
-                }
-                luna::security::Capability::Network => libluna_i18n::tr_args(
-                    "{app} wants to send data outside this computer",
-                    &[("app", &prompt.name)],
-                ),
             };
             let icon = match prompt.capability {
                 luna::security::Capability::Microphone => IconName::Microphone,
@@ -3626,12 +3793,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                 &message,
                 prompt.remote.as_deref(),
                 security_hover,
+                &i18n.borrow(),
             );
         }
 
         // Szczegóły bezpieczeństwa — tylko informacyjnie; modal zgody ma pierwszeństwo.
         if security_details && !security_modal {
-            let rows = security_detail_rows(&security_snapshot, &frame.theme);
+            let rows = security_detail_rows(&security_snapshot, &frame.theme, &i18n.borrow());
             let layout = panel::security_details_layout(size, &frame.theme, rows.len());
             let views: Vec<panel::SecurityDetailRow<'_>> = rows
                 .iter()
@@ -3644,13 +3812,16 @@ fn main() -> Result<(), Box<dyn Error>> {
                     color: row.color,
                 })
                 .collect();
+            let no_activity = i18n.borrow().tr("No activity").to_owned();
+            let dismiss = i18n.borrow().tr("Dismiss").to_owned();
             panel::paint_security_details(
                 &mut ctx,
                 &layout,
                 &views,
-                &libluna_i18n::tr("No activity"),
-                &libluna_i18n::tr("Dismiss"),
+                &no_activity,
+                &dismiss,
                 security_details_hover,
+                &i18n.borrow(),
             );
         }
 
@@ -3857,13 +4028,13 @@ fn app_menu_rows(app: &App, pinned: bool) -> Vec<panel::AppMenuRow> {
     let has_exec = app.exec.is_some();
     let installed = app.desktop_path.is_some();
     let favorite = if pinned {
-        libluna_i18n::tr("Remove from favorites")
+        app.tr("Remove from favorites")
     } else {
-        libluna_i18n::tr("Add to favorites")
+        app.tr("Add to favorites")
     };
     vec![
         AppMenuRow {
-            label: libluna_i18n::tr("Open"),
+            label: app.tr("Open"),
             action: Some(AppMenuAction::Launch),
             enabled: has_exec,
             danger: false,
@@ -3875,27 +4046,27 @@ fn app_menu_rows(app: &App, pinned: bool) -> Vec<panel::AppMenuRow> {
             danger: false,
         },
         AppMenuRow {
-            label: libluna_i18n::tr("Add to desktop"),
+            label: app.tr("Add to desktop"),
             action: Some(AppMenuAction::AddToDesktop),
             enabled: installed,
             danger: false,
         },
         AppMenuRow::separator(),
         AppMenuRow {
-            label: libluna_i18n::tr("Open as administrator"),
+            label: app.tr("Open as administrator"),
             action: Some(AppMenuAction::OpenAsAdmin),
             enabled: has_exec,
             danger: false,
         },
         AppMenuRow {
-            label: libluna_i18n::tr("Copy launch command"),
+            label: app.tr("Copy launch command"),
             action: Some(AppMenuAction::CopyCommand),
             enabled: has_exec,
             danger: false,
         },
         AppMenuRow::separator(),
         AppMenuRow {
-            label: libluna_i18n::tr("Uninstall"),
+            label: app.tr("Uninstall"),
             action: Some(AppMenuAction::Uninstall),
             enabled: installed,
             danger: true,
@@ -3982,13 +4153,18 @@ fn perform_app_menu(
 /// Zwraca `true`, gdy lista została zastąpiona. Przy `reset` czyścimy pozycję
 /// i przewinięcie (zmiana języka); przy odświeżeniu po instalacji zachowujemy
 /// miejsce, w którym użytkownik był, i tylko ograniczamy zaznaczenie do listy.
-fn reload_apps(apps: &mut Vec<App>, launcher: &mut Launcher, reset: bool) -> bool {
+fn reload_apps(
+    apps: &mut Vec<App>,
+    launcher: &mut Launcher,
+    reset: bool,
+    i18n: &Rc<RefCell<LunaI18n>>,
+) -> bool {
     let desktop = luna::apps::scan();
     if desktop.is_empty() {
         return false;
     }
     luna::apps::refresh_icon_names();
-    *apps = App::from_desktop(&desktop);
+    *apps = App::from_desktop_with_i18n(&desktop, Rc::clone(i18n));
     launcher.hover = None;
     if !launcher.chips(apps).contains(&launcher.category) {
         launcher.category = LauncherCategory::All;
@@ -4424,7 +4600,7 @@ fn open_network_settings() {
         .spawn();
 }
 
-fn build_toggles(s: &luna::system::SystemStatus) -> Vec<Toggle> {
+fn build_toggles(s: &luna::system::SystemStatus, i18n: &LunaI18n) -> Vec<Toggle> {
     let mut v = Vec::new();
     // Sieć i dźwięk na pasku to **same ikony** (bez nazwy sieci i bez „Dźwięk”) —
     // tak jak w nowoczesnych pulpitach. Pełna nazwa/SSID żyje w popupie.
@@ -4447,7 +4623,7 @@ fn build_toggles(s: &luna::system::SystemStatus) -> Vec<Toggle> {
     }
     if let Some((_pct, muted)) = s.volume {
         v.push(Toggle {
-            label: libluna_i18n::tr("Sound").to_owned(),
+            label: i18n.tr("Sound").to_owned(),
             value: None,
             icon: IconName::Volume,
             active: !muted,
@@ -4455,7 +4631,7 @@ fn build_toggles(s: &luna::system::SystemStatus) -> Vec<Toggle> {
         });
     } else {
         v.push(Toggle {
-            label: libluna_i18n::tr("Sound").to_owned(),
+            label: i18n.tr("Sound").to_owned(),
             value: None,
             icon: IconName::Volume,
             active: true,
@@ -4464,7 +4640,7 @@ fn build_toggles(s: &luna::system::SystemStatus) -> Vec<Toggle> {
     }
     if let Some(b) = s.battery {
         v.push(Toggle {
-            label: libluna_i18n::tr("Battery").to_owned(),
+            label: i18n.tr("Battery").to_owned(),
             value: Some(format!("{}%", b.percent)),
             icon: IconName::Battery,
             active: b.charging,
@@ -4473,7 +4649,7 @@ fn build_toggles(s: &luna::system::SystemStatus) -> Vec<Toggle> {
     }
     if let Some(pct) = s.brightness {
         v.push(Toggle {
-            label: libluna_i18n::tr("Brightness").to_owned(),
+            label: i18n.tr("Brightness").to_owned(),
             value: Some(format!("{pct}%")),
             icon: IconName::Brightness,
             active: pct > 0,
@@ -4638,14 +4814,14 @@ fn launch_app_as_admin(app: &App) {
         return;
     };
     let program = if program.contains('/') {
-        libluna_core::trusted::trusted_absolute_program(std::path::Path::new(&program))
+        libluna_services::trusted::trusted_absolute_program(std::path::Path::new(&program))
     } else {
-        libluna_core::trusted::trusted_program(&program)
+        libluna_services::trusted::trusted_program(&program)
     };
     let (Some(program), Some(pkexec), Some(env)) = (
         program,
-        libluna_core::trusted::trusted_setuid_program("pkexec"),
-        libluna_core::trusted::trusted_program("env"),
+        libluna_services::trusted::trusted_setuid_program("pkexec"),
+        libluna_services::trusted::trusted_program("env"),
     ) else {
         log_apps("admin: odmowa — program lub pkexec nie jest zaufany");
         return;
@@ -4654,7 +4830,7 @@ fn launch_app_as_admin(app: &App) {
     let mut cmd = Command::new(pkexec);
     cmd.env_clear();
     cmd.arg(env)
-        .arg(format!("PATH={}", libluna_core::trusted::SAFE_PATH));
+        .arg(format!("PATH={}", libluna_services::trusted::SAFE_PATH));
     if let Ok(display) = std::env::var("DISPLAY") {
         cmd.arg(format!("DISPLAY={display}"));
     }
@@ -5106,12 +5282,7 @@ fn apps_log() -> Option<std::fs::File> {
 fn log_apps(msg: &str) {
     use std::io::Write;
     if let Some(mut f) = apps_log() {
-        let _ = writeln!(
-            f,
-            "{} luna-shell: {}",
-            now_clock_full(&DateFormat::default()).0,
-            msg
-        );
+        let _ = writeln!(f, "{} luna-shell: {}", now_clock_hhmm(), msg);
     }
 }
 
@@ -5153,7 +5324,21 @@ fn open_calendar_app(year: i64, month: u32, day: Option<u32>) {
     }
 }
 
-fn now_clock_full(format: &DateFormat) -> (String, String, i64, u32, u32) {
+fn now_clock_hhmm() -> String {
+    let t = unsafe { libc::time(std::ptr::null_mut()) };
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+    let res = unsafe { libc::localtime_r(&t, tm.as_mut_ptr()) };
+    if !res.is_null() {
+        let tm = unsafe { tm.assume_init() };
+        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+    } else {
+        let secs = t as u64;
+        let secs_of_day = secs % 86_400;
+        format!("{:02}:{:02}", secs_of_day / 3600, (secs_of_day % 3600) / 60)
+    }
+}
+
+fn now_clock_full(format: &DateFormat, i18n: &LunaI18n) -> (String, String, i64, u32, u32) {
     let t = unsafe { libc::time(std::ptr::null_mut()) };
     let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
     let res = unsafe { libc::localtime_r(&t, tm.as_mut_ptr()) };
@@ -5166,7 +5351,7 @@ fn now_clock_full(format: &DateFormat) -> (String, String, i64, u32, u32) {
         let d = tm.tm_mday as u32;
         (
             format!("{h:02}:{m:02}"),
-            format.full(CivilDate::from_ymd(y as i32, mo, d)),
+            format.full(CivilDate::from_ymd(y as i32, mo, d), i18n),
             y,
             mo,
             d,
@@ -5179,7 +5364,7 @@ fn now_clock_full(format: &DateFormat) -> (String, String, i64, u32, u32) {
         let (y, mo, d) = civil_from_days(days);
         (
             format!("{h:02}:{m:02}"),
-            format.full(CivilDate::from_ymd(y as i32, mo, d)),
+            format.full(CivilDate::from_ymd(y as i32, mo, d), i18n),
             y,
             mo,
             d,
@@ -5230,20 +5415,21 @@ struct SecurityRowData {
 fn security_detail_rows(
     snapshot: &luna::security::Snapshot,
     theme: &libluna_core::Theme,
+    i18n: &LunaI18n,
 ) -> Vec<SecurityRowData> {
     use luna::security::{Capability, Status};
     let mut rows = Vec::new();
     for activity in &snapshot.activities {
         for capability in &activity.caps {
             let (icon, label) = match capability {
-                Capability::Microphone => (IconName::Microphone, libluna_i18n::tr("Microphone")),
-                Capability::Camera => (IconName::Camera, libluna_i18n::tr("Camera")),
-                Capability::Network => (IconName::Globe, libluna_i18n::tr("Remote server")),
+                Capability::Microphone => (IconName::Microphone, i18n.tr("Microphone").to_owned()),
+                Capability::Camera => (IconName::Camera, i18n.tr("Camera").to_owned()),
+                Capability::Network => (IconName::Globe, i18n.tr("Remote server").to_owned()),
             };
             let (status, color) = match activity.status {
-                Status::Allowed => (libluna_i18n::tr("Allowed"), theme.colors.dim_text),
-                Status::Ask => (libluna_i18n::tr("Awaiting consent"), theme.colors.accent),
-                Status::Denied => (libluna_i18n::tr("Denied"), theme.colors.error),
+                Status::Allowed => (i18n.tr("Allowed").to_owned(), theme.colors.dim_text),
+                Status::Ask => (i18n.tr("Awaiting consent").to_owned(), theme.colors.accent),
+                Status::Denied => (i18n.tr("Denied").to_owned(), theme.colors.error),
             };
             rows.push(SecurityRowData {
                 icon,
@@ -5264,6 +5450,7 @@ mod tests {
 
     fn app(name: &str, exec: &str) -> App {
         App {
+            i18n: Rc::new(RefCell::new(luna::i18n::new("en"))),
             icon: IconName::App,
             theme_icon: None,
             name: name.to_owned(),

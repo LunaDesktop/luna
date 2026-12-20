@@ -8,6 +8,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use libluna_i18n::LunaI18n;
+
 /// Kategoria w Ustawieniach + typy MIME i kategorie `.desktop` do filtrowania.
 #[derive(Debug, Clone, Copy)]
 pub struct Category {
@@ -161,10 +163,10 @@ fn desktop_dirs() -> Vec<PathBuf> {
 }
 
 /// Wczytuje wpisy `.desktop` (bez duplikatów — pierwszy katalog wygrywa).
-fn scan_apps() -> Vec<DesktopApp> {
+fn scan_apps(i18n: &LunaI18n) -> Vec<DesktopApp> {
     let mut seen: BTreeMap<String, DesktopApp> = BTreeMap::new();
     for dir in desktop_dirs() {
-        collect_desktop_files(&dir, &dir, &mut seen, 0);
+        collect_desktop_files(&dir, &dir, &mut seen, 0, i18n);
     }
     let mut apps: Vec<DesktopApp> = seen.into_values().collect();
     apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
@@ -176,6 +178,7 @@ fn collect_desktop_files(
     dir: &Path,
     out: &mut BTreeMap<String, DesktopApp>,
     depth: usize,
+    i18n: &LunaI18n,
 ) {
     if depth > 2 {
         return;
@@ -186,7 +189,7 @@ fn collect_desktop_files(
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect_desktop_files(base, &path, out, depth + 1);
+            collect_desktop_files(base, &path, out, depth + 1, i18n);
             continue;
         }
         if path.extension().and_then(|ext| ext.to_str()) != Some("desktop") {
@@ -198,7 +201,7 @@ fn collect_desktop_files(
         if out.contains_key(&id) {
             continue;
         }
-        if let Some(app) = parse_desktop_file(&path, &id) {
+        if let Some(app) = parse_desktop_file(&path, &id, i18n) {
             out.insert(id, app);
         }
     }
@@ -216,14 +219,14 @@ fn desktop_id(base: &Path, path: &Path) -> Option<String> {
 }
 
 /// Parsuje wpis `.desktop`; `None` dla niepoprawnych/ukrytych/nie-aplikacji.
-pub fn parse_desktop_file(path: &Path, id: &str) -> Option<DesktopApp> {
+pub fn parse_desktop_file(path: &Path, id: &str, i18n: &LunaI18n) -> Option<DesktopApp> {
     let text = std::fs::read_to_string(path).ok()?;
-    parse_desktop_entry(&text, id)
+    parse_desktop_entry(&text, id, i18n)
 }
 
 /// Czysty parser wpisu (testowalny bez systemu plików).
-pub fn parse_desktop_entry(text: &str, id: &str) -> Option<DesktopApp> {
-    parse_desktop_entry_lang(text, id, Some(libluna_i18n::locale().language()))
+pub fn parse_desktop_entry(text: &str, id: &str, i18n: &LunaI18n) -> Option<DesktopApp> {
+    parse_desktop_entry_lang(text, id, Some(i18n.language_code()))
 }
 
 /// Wariant [`parse_desktop_entry`] z jawnie podanym językiem (testy).
@@ -302,7 +305,7 @@ fn current_for(category: &Category) -> Option<String> {
 }
 
 /// Migawka: aplikacje + bieżące skojarzenia.
-pub fn snapshot() -> Defaults {
+pub fn snapshot(i18n: &LunaI18n) -> Defaults {
     let mut defaults = Defaults {
         current: vec![None; CATEGORIES.len()],
         ..Defaults::default()
@@ -310,14 +313,11 @@ pub fn snapshot() -> Defaults {
     match run("xdg-mime", &["query", "default", "text/html"]) {
         Ok(_) => defaults.available = true,
         Err(err) => {
-            defaults.error = Some(format!(
-                "{}: {err}",
-                libluna_i18n::tr("xdg-mime is not available")
-            ));
+            defaults.error = Some(format!("{}: {err}", i18n.tr("xdg-mime is not available")));
             return defaults;
         }
     }
-    defaults.apps = scan_apps();
+    defaults.apps = scan_apps(i18n);
     for (index, category) in CATEGORIES.iter().enumerate() {
         defaults.current[index] = current_for(category);
     }
@@ -365,7 +365,8 @@ MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;
 
     #[test]
     fn parses_desktop_entry_and_skips_hidden() {
-        let app = parse_desktop_entry(FIREFOX, "firefox.desktop").expect("wpis");
+        let i18n = crate::i18n::new("en");
+        let app = parse_desktop_entry(FIREFOX, "firefox.desktop", &i18n).expect("wpis");
         assert_eq!(app.name, "Firefox");
         assert_eq!(app.exec, "firefox %u");
         assert!(app.categories.contains(&"WebBrowser".to_owned()));
@@ -374,9 +375,9 @@ MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;
             .contains(&"x-scheme-handler/https".to_owned()));
 
         let hidden = FIREFOX.replace("Type=Application", "Type=Application\nNoDisplay=true");
-        assert!(parse_desktop_entry(&hidden, "ukryta.desktop").is_none());
+        assert!(parse_desktop_entry(&hidden, "ukryta.desktop", &i18n).is_none());
         let library = FIREFOX.replace("Type=Application", "Type=Link");
-        assert!(parse_desktop_entry(&library, "link.desktop").is_none());
+        assert!(parse_desktop_entry(&library, "link.desktop", &i18n).is_none());
     }
 
     #[test]
@@ -401,12 +402,14 @@ MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;
 
     #[test]
     fn apps_for_matches_category_or_mime() {
+        let i18n = crate::i18n::new("en");
         let mut defaults = Defaults::default();
         defaults.apps = vec![
-            parse_desktop_entry(FIREFOX, "firefox.desktop").unwrap(),
+            parse_desktop_entry(FIREFOX, "firefox.desktop", &i18n).unwrap(),
             parse_desktop_entry(
                 "[Desktop Entry]\nType=Application\nName=GIMP\nExec=gimp\nCategories=Graphics;\nMimeType=image/png;\n",
                 "gimp.desktop",
+                &i18n,
             )
             .unwrap(),
         ];

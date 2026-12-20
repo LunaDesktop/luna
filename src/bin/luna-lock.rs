@@ -8,9 +8,11 @@
 //! gdy PAM jest niedostępny w systemie.
 //! Po powodzeniu okno się zamyka; nie da się go zamknąć skrótem kompozytora.
 
+use std::cell::RefCell;
 use std::error::Error;
 use std::os::fd::AsRawFd;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::mpsc::{self, TryRecvError};
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,7 +22,7 @@ use libluna_core::{
     ButtonState, Event, IconSettings, IconTheme, KeyEvent, LockSettings, LockWallpaper,
     PointerButton, Rect, Size, Theme, ThemePreference, ThemeSettings,
 };
-use libluna_i18n::{set_locale, tr, tr_args};
+use libluna_i18n::LunaI18n;
 use libluna_platform::{run, AppConfig, Frame, LayerConfig};
 use libluna_render::wallpaper::{configured_path, cover, decode_png, load_path};
 use libluna_render::ImageData;
@@ -35,6 +37,8 @@ const MIN_PASSWORD: usize = 1;
 const VERIFY_POLL: Duration = Duration::from_millis(50);
 
 struct Lock {
+    /// Instancja tłumaczeń ekranu blokady.
+    i18n: Rc<RefCell<LunaI18n>>,
     entry: PasswordEntry,
     error: Option<String>,
     user: String,
@@ -45,30 +49,55 @@ struct Lock {
 }
 
 impl Lock {
+    /// Domyślny ekran blokady (testy) — angielska instancja i18n.
     fn new() -> Self {
+        Self::new_with_i18n(Rc::new(RefCell::new(luna::i18n::new("en"))))
+    }
+
+    /// Ekran blokady z własną instancją i18n.
+    fn new_with_i18n(i18n: Rc<RefCell<LunaI18n>>) -> Self {
         let user = std::env::var("USER")
             .or_else(|_| std::env::var("LOGNAME"))
             .unwrap_or_else(|_| "?".to_owned());
-        let mut entry = PasswordEntry::new(tr("Password"));
+        let language = i18n.borrow().language_code().to_owned();
+        let placeholder = i18n.borrow().tr("Password").to_owned();
+        let mut entry = PasswordEntry::new(placeholder);
         entry.set_focused(true);
         Self {
+            i18n,
             entry,
             error: None,
             user,
-            language: libluna_i18n::locale().language().to_owned(),
+            language,
             pending: None,
         }
+    }
+
+    /// Instancja tłumaczeń ekranu blokady.
+    fn i18n(&self) -> &Rc<RefCell<LunaI18n>> {
+        &self.i18n
+    }
+
+    /// Tłumaczy klucz w instancji i18n ekranu blokady.
+    fn tr(&self, key: &str) -> String {
+        self.i18n.borrow().tr(key).to_owned()
+    }
+
+    /// Tłumaczy klucz z podstawieniem `{argumentów}`.
+    fn tr_args(&self, key: &str, args: &[(&str, &str)]) -> String {
+        self.i18n.borrow().tr_args(key, args)
     }
 
     /// Odświeża napisy po zmianie języka w Ustawieniach (ekran blokady działa
     /// dalej, więc nie może czekać na ponowne uruchomienie).
     fn refresh_language(&mut self) {
-        let language = libluna_i18n::locale().language().to_owned();
+        let language = self.i18n.borrow().language_code().to_owned();
         if language == self.language {
             return;
         }
         self.language = language;
-        self.entry.set_placeholder(tr("Password"));
+        let placeholder = self.tr("Password");
+        self.entry.set_placeholder(placeholder);
         self.error = None;
     }
 
@@ -99,7 +128,8 @@ impl Lock {
             return;
         }
         if self.entry.text().chars().count() < MIN_PASSWORD {
-            self.error = Some(tr("Enter your password"));
+            let message = self.tr("Enter your password");
+            self.error = Some(message);
             return;
         }
         let password = self.entry.text().to_owned();
@@ -133,11 +163,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Ekran blokady ma obejmować **wszystkie** wyjścia, także gdy powłoka była
     // uruchomiona per-monitor (`LUNA_PANELS=all` ustawia `LUNA_OUTPUT`).
     std::env::remove_var("LUNA_OUTPUT");
-    set_locale(libluna_i18n::preferred_locale());
-    libluna_i18n::load_catalogs_from_dirs();
+    let i18n = Rc::new(RefCell::new(luna::i18n::from_config()));
+    let title = i18n.borrow().tr("Luna Lock").to_owned();
+    let poll_i18n = Rc::clone(&i18n);
 
     let system_dark = libluna_core::system_dark();
-    let config = AppConfig::new("Luna Lock")
+    let config = AppConfig::new(title)
+        .poll(move || poll_i18n.borrow_mut().poll_config())
         .app_id("eu.luna.Lock")
         .layer(LayerConfig::lock_screen("luna-lock"))
         .settings(ThemeSettings::load())
@@ -145,7 +177,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         // Escape czyści hasło; nie może odblokować ekranu przez zamknięcie procesu.
         .escape_to_exit(false);
 
-    let mut lock = Lock::new();
+    let mut lock = Lock::new_with_i18n(i18n);
     let lock_settings = LockSettings::load();
     let icon_theme = IconSettings::load().theme;
     let mut background: Option<(Size, Arc<ImageData>)> = None;
@@ -195,27 +227,30 @@ fn main() -> Result<(), Box<dyn Error>> {
                 frame.close();
             }
             Some(luna::polkit::AuthOutcome::WrongPassword) => {
+                let message = lock.tr("Incorrect password");
                 lock.entry.clear();
                 lock.entry.set_focused(true);
-                lock.error = Some(tr("Incorrect password"));
+                lock.error = Some(message);
             }
             Some(luna::polkit::AuthOutcome::Locked(detail)) => {
-                lock.entry.clear();
-                lock.entry.set_focused(true);
-                lock.error = Some(match detail {
-                    Some(detail) => tr_args(
+                let message = match detail {
+                    Some(detail) => lock.tr_args(
                         "Account locked after failed attempts: {detail}",
                         &[("detail", &detail)],
                     ),
-                    None => {
-                        tr("Account temporarily locked after failed attempts — wait a few minutes")
-                    }
-                });
-            }
-            Some(luna::polkit::AuthOutcome::Unavailable) => {
+                    None => lock.tr(
+                        "Account temporarily locked after failed attempts — wait a few minutes",
+                    ),
+                };
                 lock.entry.clear();
                 lock.entry.set_focused(true);
-                lock.error = Some(tr("Authentication is unavailable — PAM is missing"));
+                lock.error = Some(message);
+            }
+            Some(luna::polkit::AuthOutcome::Unavailable) => {
+                let message = lock.tr("Authentication is unavailable — PAM is missing");
+                lock.entry.clear();
+                lock.entry.set_focused(true);
+                lock.error = Some(message);
             }
             Some(luna::polkit::AuthOutcome::Error(message)) => {
                 lock.entry.clear();
@@ -419,7 +454,7 @@ fn paint(
     scene: &mut libluna_render::Scene,
     size: Size,
     theme: &Theme,
-    text: &libluna_render::TextEngine,
+    text: &dyn libluna_render::TextLayout,
     look: LockLook,
 ) {
     let lay = layout(size, theme);
@@ -492,17 +527,18 @@ fn paint(
             theme.colors.dim_text,
         );
     }
+    let locked_label = lock.tr("Luna is locked");
     ctx.label_center(
         lay.card.center().x,
         lay.card.y() + 172.0,
-        &tr("Luna is locked"),
+        &locked_label,
         theme.typography.caption.size,
         weight::NORMAL,
         theme.colors.dim_text,
     );
 
     lock.entry.paint(&mut ctx, lay.entry);
-    Button::new(tr("Unlock"))
+    Button::new(lock.tr("Unlock"))
         .variant(ButtonVariant::Suggested)
         .paint(&mut ctx, lay.unlock);
     if let Some(error) = &lock.error {
@@ -515,19 +551,21 @@ fn paint(
             theme.colors.error,
         );
     } else if lock.is_verifying() {
+        let checking = lock.tr("Checking password…");
         ctx.label_center(
             lay.card.center().x,
             lay.unlock.bottom() + 20.0,
-            &tr("Checking password…"),
+            &checking,
             theme.typography.caption.size,
             weight::NORMAL,
             theme.colors.dim_text,
         );
     } else {
+        let press = lock.tr("Press Enter to unlock");
         ctx.label_center(
             lay.card.center().x,
             lay.unlock.bottom() + 20.0,
-            &tr("Press Enter to unlock"),
+            &press,
             theme.typography.caption.size,
             weight::NORMAL,
             theme.colors.dim_text,

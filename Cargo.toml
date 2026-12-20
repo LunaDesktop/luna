@@ -6,7 +6,7 @@ license = "GPL-3.0-or-later"
 rust-version = "1.80"
 authors = ["Patryk Szkudlarek / libLuna contributors"]
 description = "Luna — powłoka środowiska graficznego (panel, launcher) na libLunie, działająca na kompozytorze Selene."
-# repository = "https://github.com/mijsys/luna"
+# repository = "https://github.com/LunaDesktop/luna"
 
 [workspace]
 resolver = "2"
@@ -56,11 +56,13 @@ name = "luna-security"
 path = "src/bin/luna-security.rs"
 
 [dependencies]
-libluna-core = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-core", version = "0.0.9" }
-libluna-widgets = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-widgets", version = "0.0.9" }
-libluna-render = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-render", version = "0.0.9" }
-libluna-i18n = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-i18n", version = "0.0.9" }
-libluna-platform = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-platform", version = "0.0.9" }
+libluna-core = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-core", version = "0.1.0" }
+libluna-services = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-services", version = "0.1.0" }
+libluna-widgets = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-widgets", version = "0.1.0" }
+libluna-render = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-render", version = "0.1.0" }
+libluna-i18n = { git = "https://github.com/LunaDesktop/luna-i18n.git", package = "luna-i18n", version = "0.0.9" }
+luna-region = { git = "https://github.com/LunaDesktop/luna-region.git", package = "luna-region", version = "0.0.9" }
+libluna-platform = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-platform", version = "0.1.0" }
 
 libc = "0.2"
 serde = { version = "1.0", features = ["derive"] }
@@ -76,6 +78,7 @@ zbus = { version = "5.12.0", features = ["blocking-api"] }
 opt-level = 2
 
 [profile.dev]
+debug = "line-tables-only"
 opt-level = 1
 
 [profile.release]

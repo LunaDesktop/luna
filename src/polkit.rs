@@ -5,16 +5,18 @@
 //! aktualizacje). Gdy wymagana jest autoryzacja, pokazuje okno z pytaniem o hasło,
 //! sprawdza je przez PAM i dopiero po sukcesie potwierdza cookie w `polkitd`.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::rc::Rc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use libluna_core::style::weight;
 use libluna_core::{ButtonState, Color, Event, PointerButton, Rect};
-use libluna_i18n::{tr, tr_args};
+use libluna_i18n::LunaI18n;
 use libluna_platform::{run, AppConfig, Frame};
 use libluna_widgets::{paint_icon, IconName, PaintCtx};
 use zbus::zvariant::{OwnedValue, Value};
@@ -196,9 +198,16 @@ fn agent_helper_path() -> Option<std::path::PathBuf> {
 /// hasło w drugiej (argv widać w `/proc`, więc cookie nie idzie argumentem).
 ///
 /// `Ok(())` = zalogowano i odpowiedź poszła do `polkitd` — nie wysyłaj jej ponownie.
-pub fn verify_agent_request(user: &str, cookie: &str, password: &str) -> Result<(), String> {
-    let helper = agent_helper_path()
-        .ok_or_else(|| tr("polkit-agent-helper-1 is missing — install polkit"))?;
+pub fn verify_agent_request(
+    user: &str,
+    cookie: &str,
+    password: &str,
+    i18n: &LunaI18n,
+) -> Result<(), String> {
+    let helper = agent_helper_path().ok_or_else(|| {
+        i18n.tr("polkit-agent-helper-1 is missing — install polkit")
+            .to_owned()
+    })?;
     let mut child = Command::new(&helper)
         .arg(user)
         .stdin(Stdio::piped())
@@ -242,7 +251,7 @@ pub fn verify_agent_request(user: &str, cookie: &str, password: &str) -> Result<
         .next_back();
     match detail {
         Some(line) if !line.contains("FAILURE") => Err(line.to_owned()),
-        _ => Err(tr("Incorrect password. Try again.")),
+        _ => Err(i18n.tr("Incorrect password. Try again.").to_owned()),
     }
 }
 
@@ -329,11 +338,14 @@ fn begin_verify(
 /// [`verify_agent_request`] (helper potwierdza cookie), a dla ekranu blokady
 /// [`verify_password`]. Dzięki temu okno zostaje otwarte do skutku i pokazuje
 /// konkretny powód (złe hasło, blokada konta), zamiast zamykać się po pierwszej próbie.
-pub fn show_dialog<F>(req: &AuthRequest, verify: F) -> Option<String>
+pub fn show_dialog<F>(req: &AuthRequest, verify: F, i18n: Rc<RefCell<LunaI18n>>) -> Option<String>
 where
     F: Fn(&str) -> Result<(), String> + Send + Sync + 'static,
 {
-    let cfg = AppConfig::new(tr("Authentication"))
+    let title = i18n.borrow().tr("Authentication").to_owned();
+    let poll_i18n = Rc::clone(&i18n);
+    let cfg = AppConfig::new(title)
+        .poll(move || poll_i18n.borrow_mut().poll_config())
         .app_id("eu.paganlinux.Luna.Polkit")
         .initial_size(440, 260);
 
@@ -350,7 +362,9 @@ where
     let message = if !req.message.is_empty() {
         req.message.clone()
     } else {
-        tr("Administrator privileges are required.")
+        i18n.borrow()
+            .tr("Administrator privileges are required.")
+            .to_owned()
     };
     let action = req.action_id.clone();
 
@@ -386,7 +400,7 @@ where
                 Some(Err(TryRecvError::Empty)) => None,
                 Some(Err(TryRecvError::Disconnected)) => {
                     *slot = None;
-                    Some(Err(tr("Authentication failed.")))
+                    Some(Err(i18n.borrow().tr("Authentication failed.").to_owned()))
                 }
                 None => None,
             }
@@ -425,7 +439,8 @@ where
                             // Enter — Uwierzytelnij
                             if !busy {
                                 if password.is_empty() {
-                                    error_msg = Some(tr("Enter password…"));
+                                    error_msg =
+                                        Some(i18n.borrow().tr("Enter password…").to_owned());
                                 } else {
                                     submitted = password.clone();
                                     error_msg = None;
@@ -450,7 +465,7 @@ where
                         return;
                     } else if auth_rect.contains(pe.position) && !busy {
                         if password.is_empty() {
-                            error_msg = Some(tr("Enter password…"));
+                            error_msg = Some(i18n.borrow().tr("Enter password…").to_owned());
                         } else {
                             submitted = password.clone();
                             error_msg = None;
@@ -475,19 +490,23 @@ where
         paint_icon(&mut ctx, IconName::Star, icon_rect, theme.colors.accent);
 
         // Tytuł i komunikat
+        let required = i18n.borrow().tr("Authentication required").to_owned();
         ctx.label_left(
             icon_rect.right() + 14.0,
             icon_rect.center().y - 6.0,
-            &tr("Authentication required"),
+            &required,
             theme.typography.heading.size,
             weight::BOLD,
             theme.colors.text,
         );
 
+        let user_label = i18n
+            .borrow()
+            .tr_args("User: {user}", &[("user", &user_name)]);
         ctx.label_left(
             icon_rect.right() + 14.0,
             icon_rect.center().y + 12.0,
-            &tr_args("User: {user}", &[("user", &user_name)]),
+            &user_label,
             theme.typography.caption.size,
             weight::NORMAL,
             theme.colors.dim_text,
@@ -502,10 +521,13 @@ where
             theme.colors.text,
         );
 
+        let action_label = i18n
+            .borrow()
+            .tr_args("Action: {action}", &[("action", &action)]);
         ctx.label_left(
             pad,
             96.0,
-            &tr_args("Action: {action}", &[("action", &action)]),
+            &action_label,
             theme.typography.caption.size,
             weight::NORMAL,
             theme.colors.dim_text,
@@ -519,10 +541,11 @@ where
 
         let masked = "•".repeat(password.len());
         if masked.is_empty() {
+            let placeholder = i18n.borrow().tr("Enter password…").to_owned();
             ctx.label_left(
                 input_rect.x() + 12.0,
                 input_rect.center().y,
-                &tr("Enter password…"),
+                &placeholder,
                 theme.typography.body.size,
                 weight::NORMAL,
                 theme.colors.dim_text,
@@ -549,10 +572,11 @@ where
                 Color::from_rgba8(0xe0, 0x40, 0x40, 0xff),
             );
         } else if busy {
+            let checking_label = i18n.borrow().tr("Checking…").to_owned();
             ctx.label_left(
                 pad,
                 input_rect.bottom() + 14.0,
-                &tr("Checking…"),
+                &checking_label,
                 theme.typography.caption.size,
                 weight::NORMAL,
                 theme.colors.dim_text,
@@ -564,10 +588,11 @@ where
             .fill_rounded_rect(cancel_rect, theme.radius.small, theme.colors.shade);
         ctx.scene
             .stroke_rounded_rect(cancel_rect, theme.radius.small, 1.0, theme.colors.border);
+        let cancel_label = i18n.borrow().tr("Cancel").to_owned();
         ctx.label_center(
             cancel_rect.center().x,
             cancel_rect.center().y,
-            &tr("Cancel"),
+            &cancel_label,
             theme.typography.body.size,
             weight::NORMAL,
             theme.colors.text,
@@ -581,10 +606,11 @@ where
         };
         ctx.scene
             .fill_rounded_rect(auth_rect, theme.radius.small, auth_fill);
+        let auth_label = i18n.borrow().tr("Authenticate").to_owned();
         ctx.label_center(
             auth_rect.center().x,
             auth_rect.center().y,
-            &tr("Authenticate"),
+            &auth_label,
             theme.typography.body.size,
             weight::MEDIUM,
             auth_fg,
@@ -736,7 +762,8 @@ mod tests {
         }
         // Nieistniejący użytkownik + nieprawidłowe cookie: helper musi odmówić,
         // a my zwracamy czytelny komunikat (bez zapisu do `faillock`).
-        let err = verify_agent_request("__luna_nie_ma_takiego_usera__", "zle-cookie", "x")
+        let i18n = crate::i18n::new("pl");
+        let err = verify_agent_request("__luna_nie_ma_takiego_usera__", "zle-cookie", "x", &i18n)
             .expect_err("nieprawidłowe cookie musi dać błąd");
         assert!(!err.is_empty());
     }

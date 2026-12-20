@@ -13,7 +13,9 @@
 //! To jest narzędzie diagnostyczne: każda zmiana wyglądu paska/launchera powinna tu
 //! zostawić ślad, który da się obejrzeć bez przejmowania ekranu.
 
+use std::cell::RefCell;
 use std::error::Error;
+use std::rc::Rc;
 
 use libluna_core::clock_state::{ClockActivity, StopwatchActivity, TimerActivity};
 use libluna_core::{Color, IconTheme, PanelPosition, Rect, Size, Theme};
@@ -44,11 +46,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     libluna_core::icons::set_active_icon_set(icons.effective_external());
     libluna_core::icons::set_active_icon_theme(icons.theme);
     let theme = Theme::dark();
-    let apps = App::sample();
+    let i18n = Rc::new(RefCell::new(luna::i18n::new("pl")));
+    let apps = App::sample_with_i18n(Rc::clone(&i18n));
     let bar = Rect::from_xywh(0.0, 0.0, W as f64, THICKNESS);
     // Pasek w kadrze popupów — popupy są pozycjonowane względem niego.
     let popup_bar = Rect::from_xywh(0.0, 0.0, POPUP_W as f64, THICKNESS);
-    let mut st = PanelState::sample();
+    let mut st = PanelState::sample_with_i18n(Rc::clone(&i18n));
     st.tasks.clear();
     let hover = Hover::new();
 
@@ -68,7 +71,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("grid", LauncherView::Grid),
         ("carousel", LauncherView::Carousel),
     ] {
-        let mut launcher = Launcher::new();
+        let mut launcher = Launcher::with_i18n(Rc::clone(&i18n));
         launcher.view = view;
         launcher.carousel = 2;
         // Podgląd nowego stanu: przypięte na górze (z pinezką) i ostatnio używane.
@@ -88,7 +91,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     // ── 2b) Launcher z aktywnym wyszukiwaniem (przycisk „×”) ────────────────────
-    let mut search_launcher = Launcher::new();
+    let mut search_launcher = Launcher::with_i18n(Rc::clone(&i18n));
     search_launcher.view = LauncherView::List;
     search_launcher.search = "ter".to_owned();
     search_launcher.selected = Some(0);
@@ -125,7 +128,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     save_popup(&theme, "docs/images/luna-popup-wifi.png", |ctx| {
         panel::paint_panel(&st, &hover, ctx, popup_bar);
         let r = panel::wifi_popup_rect(popup_bar, ctx.theme, ctx.text, &st);
-        panel::paint_wifi_popup(ctx, r, true, Some("PaganNet"), &networks, &hover);
+        panel::paint_wifi_popup(
+            ctx,
+            r,
+            true,
+            Some("PaganNet"),
+            &networks,
+            &hover,
+            &i18n.borrow(),
+        );
     })?;
 
     save_popup(&theme, "docs/images/luna-popup-volume.png", |ctx| {
@@ -139,6 +150,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             &["Wbudowane głośniki".to_owned(), "Słuchawki USB".to_owned()],
             Some(0),
             &hover,
+            &i18n.borrow(),
         );
     })?;
 
@@ -177,6 +189,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             &calendar_events,
             "PL",
             true,
+            &i18n.borrow(),
         );
     })?;
 
@@ -201,6 +214,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 &[],
                 "PL",
                 true,
+                &i18n.borrow(),
             );
         },
     )?;
@@ -228,19 +242,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         };
         let area = Size::new(W as f64, H as f64);
         if let Some(rect) = luna::clock_widget::visible_rect(area, &activity, now) {
-            luna::clock_widget::paint(ctx, rect, &activity, now, false);
+            luna::clock_widget::paint(ctx, rect, &activity, now, false, &i18n.borrow());
         }
     })?;
 
     save_popup(&theme, "docs/images/luna-popup-session.png", |ctx| {
         panel::paint_panel(&st, &hover, ctx, popup_bar);
-        let items = luna::power::items();
+        let items = luna::power::items(&i18n.borrow());
         panel::paint_session_menu(ctx, popup_bar, &items, &hover);
     })?;
 
     // Kalendarz + centrum powiadomień (klik w zegar).
     save_popup(&theme, "docs/images/luna-popup-notifications.png", |ctx| {
-        let mut nst = PanelState::sample();
+        let mut nst = PanelState::sample_with_i18n(Rc::clone(&i18n));
         let mut notes = Notifications::new();
         notes.push(
             Notification::new("Pliki", "Kopiowanie zakończone", "12 plików → Dokumenty")
@@ -279,16 +293,17 @@ fn main() -> Result<(), Box<dyn Error>> {
             &calendar_events,
             "PL",
             true,
+            &i18n.borrow(),
         );
         let nrect = panel::notification_center_rect(popup_bar, ctx.theme, notes.history_len());
         // Bez podświetlonego wiersza — w podglądzie nie ma kursora, a hover
         // obniżał kontrast tekstu w pierwszym powiadomieniu.
-        panel::paint_notification_center(ctx, nrect, notes.history(), false, None);
+        panel::paint_notification_center(ctx, nrect, notes.history(), false, None, &i18n.borrow());
     })?;
 
     // Pasek zadań z grupami okien (stack) i listą wyboru pod przyciskiem.
     save(&theme, "docs/images/luna-taskbar-stack.png", |ctx| {
-        let mut st = PanelState::sample();
+        let mut st = PanelState::sample_with_i18n(Rc::clone(&i18n));
         st.tasks = vec![
             Task {
                 title: "Pliki — Dokumenty".into(),

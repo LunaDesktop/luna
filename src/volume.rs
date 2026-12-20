@@ -8,6 +8,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use libluna_i18n::LunaI18n;
+
 /// Odstęp odpytywania głośności (s).
 const POLL: Duration = Duration::from_millis(1200);
 
@@ -72,11 +74,11 @@ impl VolumeWatcher {
 }
 
 /// Etykieta OSD dla stanu głośności.
-pub fn label(muted: bool) -> String {
+pub fn label(i18n: &LunaI18n, muted: bool) -> String {
     if muted {
-        libluna_i18n::tr("Muted")
+        i18n.tr("Muted").to_owned()
     } else {
-        libluna_i18n::tr("Volume")
+        i18n.tr("Volume").to_owned()
     }
 }
 
@@ -86,8 +88,9 @@ mod tests {
 
     #[test]
     fn label_reflects_mute() {
-        assert_eq!(label(false), "Głośność");
-        assert_eq!(label(true), "Wyciszono");
+        let i18n = crate::i18n::new("pl");
+        assert_eq!(label(&i18n, false), "Głośność");
+        assert_eq!(label(&i18n, true), "Wyciszono");
     }
 
     #[test]

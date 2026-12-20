@@ -10,10 +10,14 @@
 use libluna_core::holidays::{self, Holiday};
 use libluna_core::style::weight;
 use libluna_core::{Color, IconTheme, Point, Rect, Size, Theme, ThemePreference};
-use libluna_i18n::{tr, tr_args};
-use libluna_render::{ImageData, TextEngine};
-use libluna_widgets::{paint_icon, paint_icon_themed, paint_named_icon, Hover, IconName, PaintCtx};
+use libluna_i18n::LunaI18n;
+use libluna_render::{ImageData, TextEngine, TextLayout};
+use libluna_widgets::{
+    paint_icon, paint_icon_themed, paint_named_icon, Hover, IconName, PaintCtx, Surface,
+};
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::calendar::CalendarEvent;
@@ -69,9 +73,16 @@ pub struct Toggle {
     pub action: ToggleAction,
 }
 
+/// Domyślna instancja tłumaczeń dla testów i podglądów (angielski).
+fn default_i18n() -> Rc<RefCell<LunaI18n>> {
+    Rc::new(RefCell::new(crate::i18n::new("en")))
+}
+
 /// Stan panelu — czyste dane, bez logiki okna (łatwe do testów i podglądów).
 #[derive(Debug, Clone)]
 pub struct PanelState {
+    /// Instancja tłumaczeń należąca do panelu (nie do biblioteki).
+    i18n: Rc<RefCell<LunaI18n>>,
     /// Tytuł aktywnego okna lub nazwa przestrzeni.
     pub title: String,
     /// Godzina, np. „14:32”.
@@ -120,7 +131,7 @@ impl AvatarCache {
 
     /// Ładuje zdjęcie, jeśli zmienił się plik (lub jeszcze go nie wczytano).
     pub fn refresh(&mut self, login: &str) {
-        let path = libluna_core::accounts::avatar_path(login);
+        let path = libluna_services::accounts::avatar_path(login);
         let modified = path
             .as_ref()
             .and_then(|path| std::fs::metadata(path).ok())
@@ -247,10 +258,25 @@ pub struct SecurityDetailRow<'a> {
 }
 
 impl PanelState {
-    /// Przykładowy stan (podglądy, testy).
+    /// Przykładowy stan (podglądy, testy) z domyślnym angielskim.
     pub fn sample() -> Self {
+        Self::sample_with_i18n(default_i18n())
+    }
+
+    /// Przykładowy stan z własną instancją i18n — panel decyduje o języku.
+    pub fn sample_with_i18n(i18n: Rc<RefCell<LunaI18n>>) -> Self {
+        let (title, sound, battery, terminal) = {
+            let t = i18n.borrow();
+            (
+                format!("{} — {}", t.tr("Files"), t.tr("Documents")),
+                t.tr("Sound").to_owned(),
+                t.tr("Battery").to_owned(),
+                t.tr("Terminal").to_owned(),
+            )
+        };
         Self {
-            title: format!("{} — {}", tr("Files"), tr("Documents")),
+            i18n,
+            title: title.clone(),
             clock: "14:32".to_owned(),
             date: "pon, 10 paź".to_owned(),
             workspaces: 4,
@@ -264,14 +290,14 @@ impl PanelState {
                     action: ToggleAction::Wifi,
                 },
                 Toggle {
-                    label: tr("Sound"),
+                    label: sound,
                     value: None,
                     icon: IconName::Volume,
                     active: true,
                     action: ToggleAction::Volume,
                 },
                 Toggle {
-                    label: tr("Battery"),
+                    label: battery,
                     value: Some("82%".to_owned()),
                     icon: IconName::Battery,
                     active: false,
@@ -282,14 +308,14 @@ impl PanelState {
             avatar: None,
             tasks: vec![
                 Task {
-                    title: format!("{} — {}", tr("Files"), tr("Documents")),
+                    title: title.clone(),
                     app_id: "files".to_owned(),
                     active: true,
                     minimized: false,
                     maximized: false,
                 },
                 Task {
-                    title: tr("Terminal"),
+                    title: terminal,
                     app_id: "terminal".to_owned(),
                     active: false,
                     minimized: false,
@@ -303,6 +329,21 @@ impl PanelState {
             security: SecurityIndicators::default(),
             active_indicator: None,
         }
+    }
+
+    /// Instancja tłumaczeń tej powierzchni.
+    pub fn i18n(&self) -> &Rc<RefCell<LunaI18n>> {
+        &self.i18n
+    }
+
+    /// Tłumaczy klucz w instancji i18n panelu.
+    pub fn tr(&self, key: &str) -> String {
+        self.i18n.borrow().tr(key).to_owned()
+    }
+
+    /// Tłumaczy klucz z podstawieniem `{argumentów}`.
+    pub fn tr_args(&self, key: &str, args: &[(&str, &str)]) -> String {
+        self.i18n.borrow().tr_args(key, args)
     }
 }
 
@@ -327,11 +368,11 @@ impl LauncherView {
     ];
 
     /// Etykieta w przełączniku.
-    pub fn label(self) -> String {
+    pub fn label(self, i18n: &LunaI18n) -> String {
         match self {
-            LauncherView::List => tr("List"),
-            LauncherView::Grid => tr("Grid"),
-            LauncherView::Carousel => tr("Carousel"),
+            LauncherView::List => i18n.tr("List").to_owned(),
+            LauncherView::Grid => i18n.tr("Grid").to_owned(),
+            LauncherView::Carousel => i18n.tr("Carousel").to_owned(),
         }
     }
 
@@ -392,18 +433,18 @@ impl LauncherCategory {
     ];
 
     /// Etykieta w języku interfejsu.
-    pub fn label(self) -> String {
+    pub fn label(self, i18n: &LunaI18n) -> String {
         match self {
-            LauncherCategory::Favorites => tr("Favorites"),
-            LauncherCategory::All => tr("All"),
-            LauncherCategory::Multimedia => tr("Multimedia"),
-            LauncherCategory::Graphics => tr("Graphics"),
-            LauncherCategory::Tools => tr("Tools"),
-            LauncherCategory::Internet => tr("Internet"),
-            LauncherCategory::Office => tr("Office"),
-            LauncherCategory::Games => tr("Games"),
-            LauncherCategory::System => tr("System"),
-            LauncherCategory::Other => tr("Other"),
+            LauncherCategory::Favorites => i18n.tr("Favorites").to_owned(),
+            LauncherCategory::All => i18n.tr("All").to_owned(),
+            LauncherCategory::Multimedia => i18n.tr("Multimedia").to_owned(),
+            LauncherCategory::Graphics => i18n.tr("Graphics").to_owned(),
+            LauncherCategory::Tools => i18n.tr("Tools").to_owned(),
+            LauncherCategory::Internet => i18n.tr("Internet").to_owned(),
+            LauncherCategory::Office => i18n.tr("Office").to_owned(),
+            LauncherCategory::Games => i18n.tr("Games").to_owned(),
+            LauncherCategory::System => i18n.tr("System").to_owned(),
+            LauncherCategory::Other => i18n.tr("Other").to_owned(),
         }
     }
 
@@ -506,8 +547,10 @@ impl LauncherCategory {
 }
 
 /// Stan launchera: zapytanie, kategoria, zaznaczenie, przewinięcie i przypięcia.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Launcher {
+    /// Instancja tłumaczeń należąca do launchera (nie do biblioteki).
+    i18n: Rc<RefCell<LunaI18n>>,
     pub view: LauncherView,
     pub carousel: usize,
     pub selected: Option<usize>,
@@ -528,9 +571,47 @@ pub struct Launcher {
     pub recent: Vec<String>,
 }
 
+impl Default for Launcher {
+    fn default() -> Self {
+        Self::with_i18n(default_i18n())
+    }
+}
+
 impl Launcher {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Launcher z własną instancją i18n — powłoka przekazuje swoją instancję.
+    pub fn with_i18n(i18n: Rc<RefCell<LunaI18n>>) -> Self {
+        Self {
+            i18n,
+            view: LauncherView::default(),
+            carousel: 0,
+            selected: None,
+            scroll: 0.0,
+            search: String::new(),
+            category: LauncherCategory::default(),
+            caret_visible: false,
+            hover: None,
+            pinned: Vec::new(),
+            recent: Vec::new(),
+        }
+    }
+
+    /// Instancja tłumaczeń launchera.
+    pub fn i18n(&self) -> &Rc<RefCell<LunaI18n>> {
+        &self.i18n
+    }
+
+    /// Tłumaczy klucz w instancji i18n launchera.
+    pub fn tr(&self, key: &str) -> String {
+        self.i18n.borrow().tr(key).to_owned()
+    }
+
+    /// Tłumaczy klucz z podstawieniem `{argumentów}`.
+    pub fn tr_args(&self, key: &str, args: &[(&str, &str)]) -> String {
+        self.i18n.borrow().tr_args(key, args)
     }
 
     /// Ile ostatnio używanych aplikacji pamiętamy.
@@ -700,7 +781,7 @@ impl Launcher {
                 used[*index] = true;
             }
             if !frequent.is_empty() {
-                out.push(LauncherEntry::Section(tr("Frequently used")));
+                out.push(LauncherEntry::Section(self.tr("Frequently used")));
                 out.extend(
                     frequent
                         .iter()
@@ -711,9 +792,9 @@ impl Launcher {
             let rest: Vec<usize> = visible.into_iter().filter(|index| !used[*index]).collect();
             if !rest.is_empty() {
                 out.push(LauncherEntry::Section(if frequent.is_empty() {
-                    tr("Applications")
+                    self.tr("Applications")
                 } else {
-                    tr("All applications")
+                    self.tr("All applications")
                 }));
                 out.extend(rest.into_iter().map(|index| LauncherEntry::App { index }));
             }
@@ -730,7 +811,7 @@ impl Launcher {
             });
         }
         if !visible.is_empty() {
-            out.push(LauncherEntry::Section(tr("Applications")));
+            out.push(LauncherEntry::Section(self.tr("Applications")));
             out.extend(
                 visible
                     .into_iter()
@@ -739,7 +820,7 @@ impl Launcher {
         }
         let files = crate::recent_files::search(query, 6);
         if !files.is_empty() {
-            out.push(LauncherEntry::Section(tr("Files")));
+            out.push(LauncherEntry::Section(self.tr("Files")));
             out.extend(files.into_iter().map(file_entry));
         }
         if let Some(QuickAction::SearchWeb { query, url }) = web_search(query) {
@@ -937,6 +1018,8 @@ fn file_entry(file: crate::recent_files::RecentFile) -> LauncherEntry {
 /// Pozycja w launcherze.
 #[derive(Debug, Clone)]
 pub struct App {
+    /// Instancja tłumaczeń wspólna z panelem (nie do biblioteki).
+    pub i18n: Rc<RefCell<LunaI18n>>,
     /// Ikona z pakietu Luny.
     pub icon: IconName,
     /// Nazwa ikony z pliku `.desktop` (np. `firefox`) — używana przez zestaw zewnętrzny.
@@ -973,8 +1056,13 @@ impl App {
         format!("name:{}", self.name)
     }
 
-    /// Przykładowy zestaw ikon (podglądy, gdy brak `.desktop`).
+    /// Przykładowy zestaw ikon (podglądy, gdy brak `.desktop`) z domyślnym angielskim.
     pub fn sample() -> Vec<App> {
+        Self::sample_with_i18n(default_i18n())
+    }
+
+    /// Przykładowy zestaw ikon z własną instancją i18n.
+    pub fn sample_with_i18n(i18n: Rc<RefCell<LunaI18n>>) -> Vec<App> {
         const APPS: [(IconName, &str, &str); 12] = [
             (IconName::Files, "Files", "System"),
             (IconName::Settings, "Settings", "System"),
@@ -989,13 +1077,15 @@ impl App {
             (IconName::User, "Accounts", "System"),
             (IconName::Info, "Help", "System"),
         ];
+        let t = i18n.borrow();
         APPS.iter()
             .map(|(i, n, c)| App {
+                i18n: Rc::clone(&i18n),
                 icon: *i,
                 theme_icon: None,
-                name: tr(n),
+                name: t.tr(n).to_owned(),
                 description: None,
-                category: tr(c),
+                category: t.tr(c).to_owned(),
                 categories: vec![(*c).to_owned()],
                 exec: None,
                 terminal: *n == "Terminal",
@@ -1006,8 +1096,17 @@ impl App {
 
     /// Buduje pozycje launchera z wykrytych aplikacji (plików `.desktop`).
     pub fn from_desktop(list: &[crate::apps::DesktopApp]) -> Vec<App> {
+        Self::from_desktop_with_i18n(list, default_i18n())
+    }
+
+    /// Buduje pozycje launchera z wykrytych aplikacji z własną instancją i18n.
+    pub fn from_desktop_with_i18n(
+        list: &[crate::apps::DesktopApp],
+        i18n: Rc<RefCell<LunaI18n>>,
+    ) -> Vec<App> {
         list.iter()
             .map(|d| App {
+                i18n: Rc::clone(&i18n),
                 icon: crate::apps::icon_for(d),
                 theme_icon: d.icon.clone(),
                 name: d.name.clone(),
@@ -1019,6 +1118,21 @@ impl App {
                 desktop_path: d.desktop_path.clone(),
             })
             .collect()
+    }
+
+    /// Instancja tłumaczeń tej aplikacji.
+    pub fn i18n(&self) -> &Rc<RefCell<LunaI18n>> {
+        &self.i18n
+    }
+
+    /// Tłumaczy klucz w instancji i18n tej aplikacji.
+    pub fn tr(&self, key: &str) -> String {
+        self.i18n.borrow().tr(key).to_owned()
+    }
+
+    /// Tłumaczy klucz z podstawieniem `{argumentów}`.
+    pub fn tr_args(&self, key: &str, args: &[(&str, &str)]) -> String {
+        self.i18n.borrow().tr_args(key, args)
     }
 }
 
@@ -1119,7 +1233,12 @@ pub fn indicator_rect(bar: Rect, theme: &Theme, kind: IndicatorKind) -> Rect {
 }
 
 /// Prostokąty pigułek przełączników (spójne z `paint_panel`), w kolejności `state.toggles`.
-pub fn toggle_rects(bar: Rect, theme: &Theme, text: &TextEngine, state: &PanelState) -> Vec<Rect> {
+pub fn toggle_rects(
+    bar: Rect,
+    theme: &Theme,
+    text: &dyn TextLayout,
+    state: &PanelState,
+) -> Vec<Rect> {
     let t = theme;
     let cy = bar.center().y;
     let cap = t.typography.caption.size;
@@ -1147,7 +1266,7 @@ pub fn toggle_rects(bar: Rect, theme: &Theme, text: &TextEngine, state: &PanelSt
 pub fn toggle_at(
     bar: Rect,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     state: &PanelState,
     p: Point,
 ) -> Option<usize> {
@@ -1163,7 +1282,7 @@ pub fn toggle_at(
 pub fn workspace_rects(
     bar: Rect,
     theme: &Theme,
-    _text: &TextEngine,
+    _text: &dyn TextLayout,
     state: &PanelState,
 ) -> Vec<Rect> {
     let t = theme;
@@ -1184,7 +1303,7 @@ pub fn workspace_rects(
 pub fn workspace_at(
     bar: Rect,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     state: &PanelState,
     p: Point,
 ) -> Option<usize> {
@@ -1220,7 +1339,7 @@ pub enum ActivePopup {
 }
 
 /// Prostokąt sekcji zegara na środku paska.
-pub fn clock_rect(bar: Rect, theme: &Theme, text: &TextEngine, state: &PanelState) -> Rect {
+pub fn clock_rect(bar: Rect, theme: &Theme, text: &dyn TextLayout, state: &PanelState) -> Rect {
     let body = theme.typography.body.size;
     let clock = format!("{}   ·   {}", state.clock, state.date);
     let cw = text.measure(&clock, body, weight::MEDIUM).width;
@@ -1234,7 +1353,7 @@ pub fn clock_rect(bar: Rect, theme: &Theme, text: &TextEngine, state: &PanelStat
 }
 
 /// Prostokąt etykiety użytkownika na pasku.
-pub fn user_rect(bar: Rect, theme: &Theme, text: &TextEngine, state: &PanelState) -> Rect {
+pub fn user_rect(bar: Rect, theme: &Theme, text: &dyn TextLayout, state: &PanelState) -> Rect {
     let power = power_rect(bar, theme);
     let uw = text
         .measure(&state.user, theme.typography.body.size, weight::NORMAL)
@@ -1312,19 +1431,19 @@ pub fn session_menu_rect(bar: Rect, theme: &Theme) -> Rect {
 
 /// Wykrywa kliknięcie w pozycję menu sesji.
 pub fn session_item_at(bar: Rect, theme: &Theme, p: Point) -> Option<PowerAction> {
-    let items = crate::power::items();
+    let actions = crate::power::ACTIONS;
     let menu = session_menu_rect(bar, theme);
     let inner = Rect::from_xywh(
         menu.x() + 6.0,
         menu.y() + 6.0,
         menu.width() - 12.0,
-        items.len() as f64 * POWER_ITEM_H,
+        actions.len() as f64 * POWER_ITEM_H,
     );
     if !inner.contains(p) {
         return None;
     }
     let i = ((p.y - inner.y()) / POWER_ITEM_H).floor() as usize;
-    items.get(i).map(|item| item.action)
+    actions.get(i).copied()
 }
 
 /// Rysuje menu sesji (zablokuj, wyloguj, restart, wyłącz).
@@ -1386,7 +1505,12 @@ fn panel_icon(ctx: &mut PaintCtx, name: IconName, rect: Rect, color: libluna_cor
 }
 
 /// Prostokąt przycisku otwierającego Quick Panel (na lewo od kropek i przełączników).
-pub fn quick_button_rect(bar: Rect, theme: &Theme, text: &TextEngine, state: &PanelState) -> Rect {
+pub fn quick_button_rect(
+    bar: Rect,
+    theme: &Theme,
+    text: &dyn TextLayout,
+    state: &PanelState,
+) -> Rect {
     let left = workspace_rects(bar, theme, text, state)
         .first()
         .map(|r| r.x())
@@ -1445,7 +1569,12 @@ fn tray_hidden_from(total: usize, labels: bool) -> usize {
 /// lewa granica jest wyliczana z `clock_rect`/`security_chip_rect`, a gdy ikony
 /// się nie mieszczą, nadmiar trafia do przycisku overflow (zamiast nachodzić
 /// na środek paska).
-pub fn tray_layout(bar: Rect, theme: &Theme, text: &TextEngine, state: &PanelState) -> TrayLayout {
+pub fn tray_layout(
+    bar: Rect,
+    theme: &Theme,
+    text: &dyn TextLayout,
+    state: &PanelState,
+) -> TrayLayout {
     let t = theme;
     // Prawa granica: na lewo od kropek przestrzeni (tray nie może ich zasłaniać).
     let right = workspace_rects(bar, t, text, state)
@@ -1538,7 +1667,7 @@ pub enum TrayHit {
 pub fn tray_at(
     bar: Rect,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     state: &PanelState,
     p: Point,
 ) -> Option<TrayHit> {
@@ -1558,7 +1687,7 @@ pub fn tray_at(
 }
 
 /// Prostokąt menu overflow (lista ukrytych ikon).
-pub fn tray_menu_rect(bar: Rect, theme: &Theme, text: &TextEngine, state: &PanelState) -> Rect {
+pub fn tray_menu_rect(bar: Rect, theme: &Theme, text: &dyn TextLayout, state: &PanelState) -> Rect {
     let l = tray_layout(bar, theme, text, state);
     let Some(anchor) = l.overflow.or_else(|| l.icons.last().map(|(r, _)| *r)) else {
         return Rect::ZERO;
@@ -1579,7 +1708,7 @@ pub fn tray_menu_rect(bar: Rect, theme: &Theme, text: &TextEngine, state: &Panel
 pub fn tray_menu_hit(
     bar: Rect,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     state: &PanelState,
     p: Point,
 ) -> Option<usize> {
@@ -1665,10 +1794,7 @@ fn paint_tray_item(
 /// Rysuje menu overflow z ukrytymi ikonami.
 pub fn paint_tray_menu(ctx: &mut PaintCtx, rect: Rect, state: &PanelState, hover: Option<usize>) {
     let t = ctx.theme;
-    ctx.scene
-        .fill_rounded_rect(rect, t.radius.medium, t.colors.card_bg);
-    ctx.scene
-        .stroke_rounded_rect(rect, t.radius.medium, 1.0, t.colors.border);
+    Surface::card().paint(ctx, rect);
     let hidden_from = tray_hidden_from(state.tray.len(), state.tray_labels);
     let x = rect.x() + 6.0;
     let y = rect.y() + 6.0;
@@ -1957,14 +2083,18 @@ pub enum QuickHit {
     PowerOff,
 }
 
-fn slider_value(track: Rect, p: Point) -> Option<u8> {
-    let r = Rect::from_xywh(
+/// Obszar trafienia cienkiego suwaka Quick Panelu (z tolerancją w pionie i poziomie).
+pub fn quick_slider_hit_rect(track: Rect) -> Rect {
+    Rect::from_xywh(
         track.x() - 6.0,
         track.y() - 9.0,
         track.width() + 12.0,
         track.height() + 18.0,
-    );
-    if !r.contains(p) {
+    )
+}
+
+fn slider_value(track: Rect, p: Point) -> Option<u8> {
+    if !quick_slider_hit_rect(track).contains(p) {
         return None;
     }
     Some(slider_axis_value(track, p))
@@ -1985,6 +2115,19 @@ pub fn quick_volume_value(rect: Rect, theme: &Theme, p: Point) -> u8 {
 /// Wartość suwaka jasności w panelu szybkim.
 pub fn quick_brightness_value(rect: Rect, theme: &Theme, p: Point) -> u8 {
     slider_axis_value(quick_layout(rect, theme).brightness, p)
+}
+
+/// Obszar trafienia suwaka głośności w popupie głośności (także dla kółka myszy).
+pub fn volume_popup_slider_rect(rect: Rect, theme: &Theme) -> Rect {
+    let pad = theme.spacing.lg;
+    let icon_sz = 18.0;
+    let slider_y = rect.y() + pad + icon_sz + theme.spacing.lg;
+    Rect::from_xywh(
+        rect.x() + pad,
+        slider_y - 6.0,
+        rect.width() - 2.0 * pad,
+        24.0,
+    )
 }
 
 /// Wartość suwaka w popupie głośności (ten sam tor, który rysuje `paint`).
@@ -2095,7 +2238,7 @@ fn fitted_size(
     start: f64,
     min: f64,
     weight: u16,
-    engine: &TextEngine,
+    engine: &dyn TextLayout,
 ) -> f64 {
     let mut size = start;
     while size > min && engine.measure(text, size, weight).width > max_w {
@@ -2250,14 +2393,17 @@ pub struct QuickData<'a> {
 }
 
 /// Rysuje Quick Panel: profil, kafelki szybkich akcji, dźwięk/jasność, media i sesję.
-pub fn paint_quick_panel(ctx: &mut PaintCtx, rect: Rect, data: &QuickData, hover: &Hover) {
+pub fn paint_quick_panel(
+    ctx: &mut PaintCtx,
+    rect: Rect,
+    data: &QuickData,
+    hover: &Hover,
+    i18n: &LunaI18n,
+) {
     let t = ctx.theme;
     let l = quick_layout(rect, t);
     let hit = hover.position().and_then(|p| quick_hit(rect, t, p));
-    ctx.scene
-        .fill_rounded_rect(rect, t.radius.large, t.colors.card_bg);
-    ctx.scene
-        .stroke_rounded_rect(rect, t.radius.large, 1.0, t.colors.border);
+    Surface::card().paint(ctx, rect);
 
     // ── Nagłówek: awatar, użytkownik, bateria, przyciski ──
     if let Some(image) = data.avatar {
@@ -2300,12 +2446,12 @@ pub fn paint_quick_panel(ctx: &mut PaintCtx, rect: Rect, data: &QuickData, hover
     );
 
     let subtitle = match data.battery {
-        None => tr("AC power"),
+        None => i18n.tr("AC power").to_owned(),
         Some(b) if b.charging => {
-            tr_args("Battery {n}% · charging", &[("n", &b.percent.to_string())])
+            i18n.tr_args("Battery {n}% · charging", &[("n", &b.percent.to_string())])
         }
         Some(b) => match b.minutes {
-            Some(m) if m > 0 => tr_args(
+            Some(m) if m > 0 => i18n.tr_args(
                 "Battery {n}% · {h} h {min} min",
                 &[
                     ("n", &b.percent.to_string()),
@@ -2313,7 +2459,7 @@ pub fn paint_quick_panel(ctx: &mut PaintCtx, rect: Rect, data: &QuickData, hover
                     ("min", &(m % 60).to_string()),
                 ],
             ),
-            _ => tr_args("Battery {n}%", &[("n", &b.percent.to_string())]),
+            _ => i18n.tr_args("Battery {n}%", &[("n", &b.percent.to_string())]),
         },
     };
     let subtitle = ellipsize(
@@ -2378,33 +2524,33 @@ pub fn paint_quick_panel(ctx: &mut PaintCtx, rect: Rect, data: &QuickData, hover
 
     // ── Kafelki ──
     let bt_subtitle = match data.bluetooth {
-        None => tr("No adapter"),
-        Some((false, _)) => tr("Off"),
-        Some((true, 0)) => tr("On"),
-        Some((true, 1)) => tr_args("{n} device", &[("n", "1")]),
-        Some((true, n @ 2..=4)) => tr_args("{n} devices", &[("n", &n.to_string())]),
-        Some((true, n)) => tr_args("{n} devices", &[("n", &n.to_string())]),
+        None => i18n.tr("No adapter").to_owned(),
+        Some((false, _)) => i18n.tr("Off").to_owned(),
+        Some((true, 0)) => i18n.tr("On").to_owned(),
+        Some((true, 1)) => i18n.tr_args("{n} device", &[("n", "1")]),
+        Some((true, n @ 2..=4)) => i18n.tr_args("{n} devices", &[("n", &n.to_string())]),
+        Some((true, n)) => i18n.tr_args("{n} devices", &[("n", &n.to_string())]),
     };
     let bt_active = matches!(data.bluetooth, Some((true, _)));
     let night_on = data.gamma_available && data.night_light > 0;
     let night_subtitle = if !data.gamma_available {
-        tr("Unavailable")
+        i18n.tr("Unavailable").to_owned()
     } else if night_on {
-        tr_args("On · {n}%", &[("n", &data.night_light.to_string())])
+        i18n.tr_args("On · {n}%", &[("n", &data.night_light.to_string())])
     } else {
-        tr("Off")
+        i18n.tr("Off").to_owned()
     };
     let power_subtitle = if data.power_saver {
         if data.power_fallback {
-            tr("On · 30 FPS")
+            i18n.tr("On · 30 FPS").to_owned()
         } else {
-            tr("On")
+            i18n.tr("On").to_owned()
         }
     } else {
-        tr("Off")
+        i18n.tr("Off").to_owned()
     };
-    let on = tr("On");
-    let off = tr("Off");
+    let on = i18n.tr("On").to_owned();
+    let off = i18n.tr("Off").to_owned();
     let tiles: [(String, Option<String>, String, bool); 6] = [
         (
             "Wi-Fi".to_owned(),
@@ -2418,7 +2564,7 @@ pub fn paint_quick_panel(ctx: &mut PaintCtx, rect: Rect, data: &QuickData, hover
         ),
         ("Bluetooth".to_owned(), None, bt_subtitle, bt_active),
         (
-            tr("Airplane"),
+            i18n.tr("Airplane").to_owned(),
             None,
             if data.airplane {
                 on.clone()
@@ -2428,13 +2574,23 @@ pub fn paint_quick_panel(ctx: &mut PaintCtx, rect: Rect, data: &QuickData, hover
             data.airplane,
         ),
         (
-            tr("Do not"),
-            Some(tr("disturb")),
+            i18n.tr("Do not").to_owned(),
+            Some(i18n.tr("disturb").to_owned()),
             if data.dnd { on.clone() } else { off.clone() },
             data.dnd,
         ),
-        (tr("Night light"), None, night_subtitle, night_on),
-        (tr("Power saver"), None, power_subtitle, data.power_saver),
+        (
+            i18n.tr("Night light").to_owned(),
+            None,
+            night_subtitle,
+            night_on,
+        ),
+        (
+            i18n.tr("Power saver").to_owned(),
+            None,
+            power_subtitle,
+            data.power_saver,
+        ),
     ];
     let tile_hits = [
         QuickHit::Wifi,
@@ -2461,10 +2617,11 @@ pub fn paint_quick_panel(ctx: &mut PaintCtx, rect: Rect, data: &QuickData, hover
     // ── Dźwięk i jasność ──
     ctx.scene
         .fill_rounded_rect(l.settings, t.radius.medium, t.colors.view_bg);
+    let sound_label = i18n.tr("Sound and volume").to_owned();
     ctx.label_left(
         l.settings.x() + 12.0,
         l.settings.y() + 18.0,
-        &tr("Sound and volume"),
+        &sound_label,
         t.typography.body.size,
         weight::BOLD,
         t.colors.text,
@@ -2507,8 +2664,8 @@ pub fn paint_quick_panel(ctx: &mut PaintCtx, rect: Rect, data: &QuickData, hover
     );
 
     let sink = match data.sink {
-        Some(s) => tr_args("Output: {name}", &[("name", s)]),
-        None => tr("Output: default"),
+        Some(s) => i18n.tr_args("Output: {name}", &[("name", s)]),
+        None => i18n.tr("Output: default").to_owned(),
     };
     let sink = ellipsize(
         &sink,
@@ -2532,10 +2689,11 @@ pub fn paint_quick_panel(ctx: &mut PaintCtx, rect: Rect, data: &QuickData, hover
     } else {
         t.colors.dim_text
     };
+    let brightness_label = i18n.tr("Brightness").to_owned();
     ctx.label_left(
         l.settings.x() + 12.0,
         l.settings.y() + 78.0,
-        &tr("Brightness"),
+        &brightness_label,
         t.typography.body.size,
         weight::BOLD,
         brightness_fg,
@@ -2585,12 +2743,12 @@ pub fn paint_quick_panel(ctx: &mut PaintCtx, rect: Rect, data: &QuickData, hover
     let title = if has_media {
         title.to_owned()
     } else {
-        tr(title)
+        i18n.tr(title).to_owned()
     };
     let artist = if has_media {
         artist.to_owned()
     } else {
-        tr(artist)
+        i18n.tr(artist).to_owned()
     };
     let media_text_x = l.media_art.right() + 12.0;
     let media_text_w = (l.media_buttons[0].x() - 8.0 - media_text_x).max(0.0);
@@ -2692,7 +2850,12 @@ pub fn paint_quick_panel(ctx: &mut PaintCtx, rect: Rect, data: &QuickData, hover
     for (i, (r, label)) in l
         .session
         .iter()
-        .zip([tr("Lock"), tr("Log out"), tr("Reboot"), tr("Power off")])
+        .zip([
+            i18n.tr("Lock"),
+            i18n.tr("Log out"),
+            i18n.tr("Reboot"),
+            i18n.tr("Power off"),
+        ])
         .enumerate()
     {
         let target = match i {
@@ -2775,15 +2938,13 @@ pub fn paint_volume_popup(
     sources: &[String],
     active_source: Option<usize>,
     hover: &Hover,
+    i18n: &LunaI18n,
 ) {
     let t = ctx.theme;
     let hit = hover
         .position()
         .and_then(|p| volume_popup_hit(rect, t, p, sources.len()));
-    ctx.scene
-        .fill_rounded_rect(rect, t.radius.large, t.colors.card_bg);
-    ctx.scene
-        .stroke_rounded_rect(rect, t.radius.large, 1.0, t.colors.border);
+    Surface::card().paint(ctx, rect);
 
     let pad = t.spacing.lg;
     let icon_sz = 18.0;
@@ -2799,17 +2960,18 @@ pub fn paint_volume_popup(
         },
     );
 
+    let sound_label = i18n.tr("Sound and volume").to_owned();
     ctx.label_left(
         icon_rect.right() + t.spacing.sm,
         icon_rect.center().y,
-        &tr("Sound and volume"),
+        &sound_label,
         t.typography.body.size,
         weight::BOLD,
         t.colors.text,
     );
 
     let status_str = if muted {
-        tr_args("{n}% (muted)", &[("n", &pct.to_string())])
+        i18n.tr_args("{n}% (muted)", &[("n", &pct.to_string())])
     } else {
         format!("{pct}%")
     };
@@ -2909,11 +3071,19 @@ pub fn paint_volume_popup(
     let mute_w = rect.right() - pad - (plus_rect.right() + t.spacing.md);
     let mute_rect = Rect::from_xywh(plus_rect.right() + t.spacing.md, btn_y, mute_w, btn_h);
     let (mbg, mfg, mlabel) = if muted {
-        (t.colors.accent, t.colors.accent_fg, tr("Unmute"))
+        (
+            t.colors.accent,
+            t.colors.accent_fg,
+            i18n.tr("Unmute").to_owned(),
+        )
     } else if hit == Some(VolumeAction::ToggleMute) {
-        (libluna_widgets::hover_fill(t), t.colors.text, tr("Mute"))
+        (
+            libluna_widgets::hover_fill(t),
+            t.colors.text,
+            i18n.tr("Mute").to_owned(),
+        )
     } else {
-        (t.colors.view_bg, t.colors.text, tr("Mute"))
+        (t.colors.view_bg, t.colors.text, i18n.tr("Mute").to_owned())
     };
     ctx.scene.fill_rounded_rect(mute_rect, t.radius.small, mbg);
     if !muted {
@@ -2933,10 +3103,11 @@ pub fn paint_volume_popup(
     if !sources.is_empty() {
         let rows = volume_source_rects(rect, t, sources.len());
         if let Some(first) = rows.first() {
+            let output_label = i18n.tr("Output").to_owned();
             ctx.label_left(
                 first.x(),
                 first.y() - t.spacing.md,
-                &tr("Output"),
+                &output_label,
                 t.typography.caption.size,
                 weight::MEDIUM,
                 t.colors.dim_text,
@@ -2997,12 +3168,7 @@ pub fn volume_popup_hit(
     let pad = theme.spacing.lg;
     let icon_sz = 18.0;
     let slider_y = rect.y() + pad + icon_sz + theme.spacing.lg;
-    let slider_hit = Rect::from_xywh(
-        rect.x() + pad,
-        slider_y - 6.0,
-        rect.width() - 2.0 * pad,
-        24.0,
-    );
+    let slider_hit = volume_popup_slider_rect(rect, theme);
     if slider_hit.contains(p) {
         let frac = ((p.x - slider_hit.x()) / slider_hit.width()).clamp(0.0, 1.0);
         return Some(VolumeAction::SetLevel((frac * 100.0).round() as u8));
@@ -3044,7 +3210,12 @@ pub enum WifiAction {
     SelectNetwork(String),
 }
 
-pub fn wifi_popup_rect(bar: Rect, theme: &Theme, _text: &TextEngine, _state: &PanelState) -> Rect {
+pub fn wifi_popup_rect(
+    bar: Rect,
+    theme: &Theme,
+    _text: &dyn TextLayout,
+    _state: &PanelState,
+) -> Rect {
     let w = 290.0;
     let h = 270.0;
     let pad = 6.0;
@@ -3060,15 +3231,13 @@ pub fn paint_wifi_popup(
     connected_ssid: Option<&str>,
     networks: &[WifiNetwork],
     hover: &Hover,
+    i18n: &LunaI18n,
 ) {
     let t = ctx.theme;
     let hit = hover
         .position()
         .and_then(|p| wifi_popup_hit(rect, t, p, connected_ssid, networks));
-    ctx.scene
-        .fill_rounded_rect(rect, t.radius.large, t.colors.card_bg);
-    ctx.scene
-        .stroke_rounded_rect(rect, t.radius.large, 1.0, t.colors.border);
+    Surface::card().paint(ctx, rect);
 
     let pad = t.spacing.lg;
     let icon_sz = 18.0;
@@ -3099,21 +3268,30 @@ pub fn paint_wifi_popup(
     // run into the pill.
     let title_x = icon_rect.right() + t.spacing.sm;
     let title_max = (sw_rect.x() - title_x - t.spacing.sm).max(0.0);
+    let title = i18n.tr("Wi-Fi network").to_owned();
     ctx.label_left_fit(
         title_x,
         icon_rect.center().y,
-        &tr("Wi-Fi network"),
+        &title,
         t.typography.body.size,
         weight::BOLD,
         t.colors.text,
         title_max,
     );
     let (sw_bg, sw_fg, sw_lbl) = if wifi_enabled {
-        (t.colors.accent, t.colors.accent_fg, tr("On"))
+        (
+            t.colors.accent,
+            t.colors.accent_fg,
+            i18n.tr("On").to_owned(),
+        )
     } else if hit == Some(WifiAction::TogglePower) {
-        (libluna_widgets::hover_fill(t), t.colors.text, tr("Off"))
+        (
+            libluna_widgets::hover_fill(t),
+            t.colors.text,
+            i18n.tr("Off").to_owned(),
+        )
     } else {
-        (t.colors.shade, t.colors.dim_text, tr("Off"))
+        (t.colors.shade, t.colors.dim_text, i18n.tr("Off").to_owned())
     };
     ctx.scene.fill_rounded_rect(sw_rect, sw_h / 2.0, sw_bg);
     if !wifi_enabled {
@@ -3137,10 +3315,11 @@ pub fn paint_wifi_popup(
 
     let list_y = sep_y + t.spacing.md;
     if !wifi_enabled {
+        let disabled = i18n.tr("Wi-Fi is disabled").to_owned();
         ctx.label_center(
             rect.center().x,
             list_y + 40.0,
-            &tr("Wi-Fi is disabled"),
+            &disabled,
             t.typography.body.size,
             weight::NORMAL,
             t.colors.dim_text,
@@ -3161,7 +3340,7 @@ pub fn paint_wifi_popup(
         // The status hugs the right edge; the SSID gets only the remaining room
         // and is ellipsized. Otherwise a long SSID ran under “Connected” and the
         // two labels merged into unreadable glyphs.
-        let status = tr("Connected");
+        let status = i18n.tr("Connected").to_owned();
         let status_w = ctx.measure(&status, t.typography.caption.size, weight::NORMAL);
         ctx.label_right(
             conn_rect.right() - 10.0,
@@ -3190,10 +3369,11 @@ pub fn paint_wifi_popup(
     };
 
     if networks.is_empty() && connected_ssid.is_none() {
+        let empty = i18n.tr("No Wi-Fi networks found").to_owned();
         ctx.label_center(
             rect.center().x,
             items_start_y + 30.0,
-            &tr("No Wi-Fi networks found"),
+            &empty,
             t.typography.body.size,
             weight::NORMAL,
             t.colors.dim_text,
@@ -3329,21 +3509,22 @@ pub fn calendar_popup_rect(bar: Rect, _theme: &Theme) -> Rect {
 }
 
 /// Nazwa miesiąca w języku interfejsu (1 = styczeń).
-pub fn month_name(month: u32) -> String {
-    match month {
-        1 => tr("January"),
-        2 => tr("February"),
-        3 => tr("March"),
-        4 => tr("April"),
-        5 => tr("May"),
-        6 => tr("June"),
-        7 => tr("July"),
-        8 => tr("August"),
-        9 => tr("September"),
-        10 => tr("October"),
-        11 => tr("November"),
-        _ => tr("December"),
-    }
+pub fn month_name(month: u32, i18n: &LunaI18n) -> String {
+    let key = match month {
+        1 => "January",
+        2 => "February",
+        3 => "March",
+        4 => "April",
+        5 => "May",
+        6 => "June",
+        7 => "July",
+        8 => "August",
+        9 => "September",
+        10 => "October",
+        11 => "November",
+        _ => "December",
+    };
+    i18n.tr(key).to_owned()
 }
 
 pub fn days_in_month(year: i64, month: u32) -> u32 {
@@ -3397,6 +3578,7 @@ pub fn paint_calendar_popup(
     today_month: u32,
     today_day: u32,
     selected_day: Option<u32>,
+    i18n: &LunaI18n,
 ) {
     paint_calendar_popup_with_events(
         ctx,
@@ -3412,6 +3594,7 @@ pub fn paint_calendar_popup(
         &[],
         "",
         true,
+        i18n,
     );
 }
 
@@ -3430,12 +3613,10 @@ pub fn paint_calendar_popup_with_events(
     events: &[CalendarEvent],
     holiday_country: &str,
     use_24h: bool,
+    i18n: &LunaI18n,
 ) {
     let t = ctx.theme;
-    ctx.scene
-        .fill_rounded_rect(rect, t.radius.large, t.colors.card_bg);
-    ctx.scene
-        .stroke_rounded_rect(rect, t.radius.large, 1.0, t.colors.border);
+    Surface::card().paint(ctx, rect);
 
     let pad = t.spacing.lg;
     ctx.label_center(
@@ -3494,7 +3675,7 @@ pub fn paint_calendar_popup_with_events(
     );
 
     let month_idx = view_month.clamp(1, 12);
-    let title = format!("{} {}", month_name(month_idx), view_year);
+    let title = format!("{} {}", month_name(month_idx, i18n), view_year);
     ctx.label_center(
         rect.center().x,
         nav_y + arrow_btn_sz / 2.0,
@@ -3508,13 +3689,13 @@ pub fn paint_calendar_popup_with_events(
     let grid_w = rect.width() - 2.0 * pad;
     let cell_w = grid_w / 7.0;
     let weekdays = [
-        tr("Mon"),
-        tr("Tue"),
-        tr("Wed"),
-        tr("Thu"),
-        tr("Fri"),
-        tr("Sat"),
-        tr("Sun"),
+        i18n.tr("Mon"),
+        i18n.tr("Tue"),
+        i18n.tr("Wed"),
+        i18n.tr("Thu"),
+        i18n.tr("Fri"),
+        i18n.tr("Sat"),
+        i18n.tr("Sun"),
     ];
     let day_names_y = nav_y + arrow_btn_sz + t.spacing.md;
 
@@ -3634,7 +3815,7 @@ pub fn paint_calendar_popup_with_events(
             ctx.label_left(
                 rect.x() + pad + 14.0,
                 ey,
-                &tr(holiday.name),
+                i18n.tr(holiday.name),
                 t.typography.caption.size,
                 weight::MEDIUM,
                 t.colors.warning,
@@ -3643,10 +3824,11 @@ pub fn paint_calendar_popup_with_events(
         }
 
         if day_events.is_empty() && day_holidays.is_empty() {
+            let no_events = i18n.tr("No events").to_owned();
             ctx.label_left(
                 rect.x() + pad,
                 ey,
-                &tr("No events"),
+                &no_events,
                 t.typography.caption.size,
                 weight::NORMAL,
                 t.colors.dim_text,
@@ -3667,7 +3849,7 @@ pub fn paint_calendar_popup_with_events(
                         };
                         format!("{hour}:{:02} {suffix}", minute % 60)
                     }
-                    None => tr("All day"),
+                    None => i18n.tr("All day").to_owned(),
                 };
                 let time_width = ctx.measure(&time, t.typography.caption.size, weight::MEDIUM);
                 ctx.label_left(
@@ -3707,10 +3889,11 @@ pub fn paint_calendar_popup_with_events(
         .fill_rounded_rect(open, t.radius.small, t.colors.accent.scale_alpha(0.18));
     ctx.scene
         .stroke_rounded_rect(open, t.radius.small, 1.0, t.colors.accent);
+    let open_label = i18n.tr("Open calendar").to_owned();
     ctx.label_center(
         open.center().x,
         open.center().y,
-        &tr("Open calendar"),
+        &open_label,
         t.typography.caption.size,
         weight::BOLD,
         t.colors.accent,
@@ -3892,6 +4075,7 @@ pub fn paint_notification_center(
     history: &[Notification],
     dnd: bool,
     hover: Option<usize>,
+    i18n: &LunaI18n,
 ) {
     let t = ctx.theme;
     let l = notification_layout(rect, t, history.len());
@@ -3900,10 +4084,11 @@ pub fn paint_notification_center(
     ctx.scene
         .stroke_rounded_rect(rect, t.radius.large, 1.0, t.colors.border);
 
+    let notifications_label = i18n.tr("Notifications").to_owned();
     ctx.label_left(
         l.header.x(),
         l.header.center().y,
-        &tr("Notifications"),
+        &notifications_label,
         t.typography.body.size,
         weight::BOLD,
         t.colors.text,
@@ -3912,10 +4097,11 @@ pub fn paint_notification_center(
     if !history.is_empty() {
         ctx.scene
             .fill_rounded_rect(l.clear, t.radius.small, t.colors.shade);
+        let clear_label = i18n.tr("Clear").to_owned();
         ctx.label_center(
             l.clear.center().x,
             l.clear.center().y,
-            &tr("Clear"),
+            &clear_label,
             t.typography.caption.size,
             weight::MEDIUM,
             t.colors.text,
@@ -3926,19 +4112,21 @@ pub fn paint_notification_center(
         let cy = rect.center().y;
         let icon = Rect::from_xywh(rect.center().x - 16.0, cy - 44.0, 32.0, 32.0);
         panel_icon(ctx, IconName::Info, icon, t.colors.dim_text);
+        let empty_label = i18n.tr("No notifications").to_owned();
         ctx.label_center(
             rect.center().x,
             cy + 4.0,
-            &tr("No notifications"),
+            &empty_label,
             t.typography.body.size,
             weight::NORMAL,
             t.colors.dim_text,
         );
         if dnd {
+            let dnd_label = i18n.tr("Do Not Disturb").to_owned();
             ctx.label_center(
                 rect.center().x,
                 cy + 26.0,
-                &tr("Do Not Disturb"),
+                &dnd_label,
                 t.typography.caption.size,
                 weight::NORMAL,
                 t.colors.accent,
@@ -4010,10 +4198,11 @@ pub fn paint_notification_center(
 
     let more = history.len().saturating_sub(l.rows.len());
     if more > 0 {
+        let more_label = i18n.tr_args("+{n} more", &[("n", &more.to_string())]);
         ctx.label_center(
             rect.center().x,
             rect.bottom() - 10.0,
-            &tr_args("+{n} more", &[("n", &more.to_string())]),
+            &more_label,
             cap,
             weight::NORMAL,
             t.colors.dim_text,
@@ -4027,7 +4216,7 @@ pub fn popup_bounding_rect(
     bar: Rect,
     larea: Rect,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     state: &PanelState,
 ) -> Option<Rect> {
     match popup {
@@ -4052,7 +4241,7 @@ pub fn popup_trigger_rect(
     popup: ActivePopup,
     bar: Rect,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     state: &PanelState,
 ) -> Option<Rect> {
     match popup {
@@ -4207,7 +4396,7 @@ const TASK_BADGE_W: f64 = 20.0;
 pub fn task_group_layout(
     bar: Rect,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     groups: &[TaskGroup],
     clock: Rect,
 ) -> (Vec<Rect>, bool) {
@@ -4263,7 +4452,7 @@ pub fn task_group_layout(
 pub fn task_layout(
     bar: Rect,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     tasks: &[Task],
     clock: Rect,
 ) -> (Vec<Rect>, bool) {
@@ -4282,7 +4471,7 @@ pub fn task_layout(
 pub fn task_rects(
     bar: Rect,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     tasks: &[Task],
     clock: Rect,
 ) -> Vec<Rect> {
@@ -4541,7 +4730,7 @@ fn screenshot_card_height(count: usize) -> f64 {
     SHOT_CARD_PAD * 2.0 + SHOT_HEADER_H + SHOT_GAP + SHOT_PRIMARY_H + secondary
 }
 
-fn screenshot_chip_width(label: &str, theme: &Theme, text: &TextEngine) -> f64 {
+fn screenshot_chip_width(label: &str, theme: &Theme, text: &dyn TextLayout) -> f64 {
     let size = theme.typography.body.size;
     let width = text.measure(label, size, weight::MEDIUM).width;
     (SHOT_CARD_PAD * 2.0 + SHOT_ICON + SHOT_GAP + width).max(SHOT_TILE_H)
@@ -4555,7 +4744,7 @@ pub fn screenshot_pill_rect_at(
     position: PanelPosition,
     labels: &[String],
     theme: &Theme,
-    _text: &TextEngine,
+    _text: &dyn TextLayout,
 ) -> Rect {
     let height = screenshot_card_height(labels.len());
     let width = SHOT_CARD_W.max(
@@ -4576,7 +4765,7 @@ pub fn screenshot_chip_rects(
     pill: Rect,
     labels: &[String],
     _theme: &Theme,
-    _text: &TextEngine,
+    _text: &dyn TextLayout,
 ) -> Vec<Rect> {
     if labels.is_empty() {
         return Vec::new();
@@ -4613,7 +4802,7 @@ pub fn screenshot_chip_at(
     pill: Rect,
     labels: &[String],
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     p: Point,
 ) -> Option<usize> {
     screenshot_chip_rects(pill, labels, theme, text)
@@ -4630,6 +4819,7 @@ pub fn paint_screenshot_menu(
     labels: &[String],
     actions: &[TaskMenuAction],
     hovered: Option<usize>,
+    i18n: &LunaI18n,
 ) {
     let t = *ctx.theme;
     let colors = t.colors;
@@ -4647,10 +4837,11 @@ pub fn paint_screenshot_menu(
         SHOT_ICON,
     );
     panel_icon(ctx, IconName::Screenshot, icon_rect, colors.text);
+    let screenshot_label = i18n.tr("Screenshot").to_owned();
     ctx.label_left(
         icon_rect.right() + SHOT_GAP,
         header_y + SHOT_HEADER_H / 2.0,
-        &tr("Screenshot"),
+        &screenshot_label,
         t.typography.body.size,
         weight::BOLD,
         colors.text,
@@ -4893,7 +5084,7 @@ pub fn paint_app_menu(ctx: &mut PaintCtx, rect: Rect, rows: &[AppMenuRow], hover
 pub fn task_at(
     bar: Rect,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     tasks: &[Task],
     clock: Rect,
     p: Point,
@@ -4914,7 +5105,7 @@ pub fn task_at(
 pub fn task_group_at(
     bar: Rect,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     tasks: &[Task],
     clock: Rect,
     p: Point,
@@ -4933,7 +5124,7 @@ pub fn task_group_at(
 pub fn task_group_rects(
     bar: Rect,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     tasks: &[Task],
     clock: Rect,
 ) -> Vec<Rect> {
@@ -4946,7 +5137,7 @@ pub fn task_group_at_at(
     bar: Rect,
     position: PanelPosition,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     state: &PanelState,
     p: Point,
 ) -> Option<usize> {
@@ -4962,7 +5153,7 @@ pub fn task_group_rects_at(
     bar: Rect,
     position: PanelPosition,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     state: &PanelState,
 ) -> Vec<Rect> {
     if position.is_vertical() {
@@ -5433,7 +5624,7 @@ pub(crate) fn ellipsize(
     max_w: f64,
     size: f64,
     weight: u16,
-    engine: &TextEngine,
+    engine: &dyn TextLayout,
 ) -> String {
     if max_w <= 0.0 || engine.measure(text, size, weight).width <= max_w {
         return text.to_owned();
@@ -5457,7 +5648,13 @@ pub(crate) fn ellipsize(
 ///
 /// Używane w polu wyszukiwania: przy długiej frazie widać jej końcówkę z „…”
 /// na początku, a nie początek ucięty pod przyciskiem „×”.
-fn ellipsize_left(text: &str, max_w: f64, size: f64, weight: u16, engine: &TextEngine) -> String {
+fn ellipsize_left(
+    text: &str,
+    max_w: f64,
+    size: f64,
+    weight: u16,
+    engine: &dyn TextLayout,
+) -> String {
     if max_w <= 0.0 || engine.measure(text, size, weight).width <= max_w {
         return text.to_owned();
     }
@@ -5609,7 +5806,6 @@ pub fn paint_panel_styled(
         None => bar_bg,
     };
     if rounded {
-        // Miękki cień + zaokrąglona karta, jak pływający pasek.
         ctx.scene.fill_rounded_rect(
             Rect::from_xywh(rect.x() + 2.0, rect.y() + 4.0, rect.width(), rect.height()),
             t.radius.medium,
@@ -5619,7 +5815,6 @@ pub fn paint_panel_styled(
         ctx.scene
             .stroke_rounded_rect(rect, t.radius.medium, 1.0, t.colors.border);
     } else {
-        // Pływający, ale kanciasty pasek też powinien odciąć się od pulpitu.
         if t.panel.float == Some(true) {
             ctx.scene.fill_rounded_rect(
                 Rect::from_xywh(rect.x() + 2.0, rect.y() + 4.0, rect.width(), rect.height()),
@@ -5864,7 +6059,7 @@ pub fn security_chip_rect(
     bar: Rect,
     clock_r: Rect,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     state: &PanelState,
 ) -> Option<Rect> {
     let count = security_icon_count(&state.security);
@@ -5944,6 +6139,7 @@ pub fn paint_security_dialog(
     message: &str,
     remote: Option<&str>,
     hover: Option<SecurityChoice>,
+    i18n: &LunaI18n,
 ) {
     let t = *ctx.theme;
     let card = layout.card;
@@ -5987,10 +6183,11 @@ pub fn paint_security_dialog(
         weight::MEDIUM,
         ctx.text,
     );
+    let security_title = i18n.tr("Luna Security").to_owned();
     ctx.label_left(
         text_x,
         card.y() + pad + 6.0,
-        &tr("Luna Security"),
+        &security_title,
         t.typography.heading.size,
         weight::BOLD,
         t.colors.text,
@@ -6036,7 +6233,7 @@ pub fn paint_security_dialog(
         t.colors.text,
     );
     if let Some(remote) = remote {
-        let line = format!("{}: {remote}", tr("Remote server"));
+        let line = format!("{}: {remote}", i18n.tr("Remote server"));
         let line = ellipsize(
             &line,
             card.width() - 2.0 * pad,
@@ -6053,25 +6250,28 @@ pub fn paint_security_dialog(
             t.colors.dim_text,
         );
     }
+    let remembered = i18n.tr("The decision will be remembered").to_owned();
     ctx.label_left(
         card.x() + pad,
         layout.deny.y() - 10.0,
-        &tr("The decision will be remembered"),
+        &remembered,
         t.typography.caption.size,
         weight::NORMAL,
         t.colors.dim_text,
     );
+    let deny_label = i18n.tr("Deny").to_owned();
     paint_security_button(
         ctx,
         layout.deny,
-        &tr("Deny"),
+        &deny_label,
         false,
         hover == Some(SecurityChoice::Deny),
     );
+    let allow_label = i18n.tr("Allow").to_owned();
     paint_security_button(
         ctx,
         layout.allow,
-        &tr("Allow"),
+        &allow_label,
         true,
         hover == Some(SecurityChoice::Allow),
     );
@@ -6086,6 +6286,7 @@ pub fn paint_security_details(
     empty: &str,
     close_label: &str,
     hover_close: bool,
+    i18n: &LunaI18n,
 ) {
     let t = *ctx.theme;
     let card = layout.card;
@@ -6095,10 +6296,11 @@ pub fn paint_security_details(
         .stroke_rounded_rect(card, t.radius.large, 1.0, t.colors.border);
 
     let pad = t.spacing.lg;
+    let security_title = i18n.tr("Luna Security").to_owned();
     ctx.label_left(
         card.x() + pad,
         card.y() + pad + 4.0,
-        &tr("Luna Security"),
+        &security_title,
         t.typography.heading.size,
         weight::BOLD,
         t.colors.text,
@@ -6258,8 +6460,9 @@ pub struct LauncherRects {
 pub fn launcher_rects(
     area: Rect,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     chips: &[LauncherCategory],
+    i18n: &LunaI18n,
 ) -> LauncherRects {
     let pad = 14.0;
     let inner_x = area.x() + pad;
@@ -6278,7 +6481,7 @@ pub fn launcher_rects(
     let cap = theme.typography.caption.size;
     let right = area.right() - pad;
     for category in chips {
-        let label = category.label();
+        let label = category.label(i18n);
         let width = (text.measure(&label, cap, weight::MEDIUM).width + 46.0).max(92.0);
         if x + width > right && x > inner_x {
             x = inner_x;
@@ -6359,11 +6562,12 @@ pub enum LauncherSidebarHit {
 pub fn launcher_sidebar_at(
     area: Rect,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     chips: &[LauncherCategory],
     p: Point,
+    i18n: &LunaI18n,
 ) -> Option<LauncherSidebarHit> {
-    let r = launcher_rects(area, theme, text, chips);
+    let r = launcher_rects(area, theme, text, chips, i18n);
     if let Some((category, _)) = r
         .categories
         .iter()
@@ -6385,11 +6589,12 @@ pub fn launcher_sidebar_at(
 pub fn launcher_view_at(
     area: Rect,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     chips: &[LauncherCategory],
     p: Point,
+    i18n: &LunaI18n,
 ) -> Option<LauncherView> {
-    let r = launcher_rects(area, theme, text, chips);
+    let r = launcher_rects(area, theme, text, chips, i18n);
     r.views
         .iter()
         .position(|v| v.contains(p))
@@ -6461,10 +6666,11 @@ fn launcher_content(
     launcher: &Launcher,
     area: Rect,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
 ) -> Rect {
     let chips = launcher.chips(apps);
-    launcher_rects(area, theme, text, &chips).content
+    let i18n = launcher.i18n.borrow();
+    launcher_rects(area, theme, text, &chips, &i18n).content
 }
 
 /// Result row under `p` (sections are not selectable).
@@ -6475,7 +6681,7 @@ pub fn launcher_entry_at(
     launcher: &Launcher,
     area: Rect,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     p: Point,
 ) -> Option<usize> {
     let entries = launcher.entries(apps);
@@ -6502,7 +6708,7 @@ pub fn launcher_entry_rect(
     launcher: &Launcher,
     area: Rect,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     index: usize,
 ) -> Option<Rect> {
     let entries = launcher.entries(apps);
@@ -6523,7 +6729,7 @@ pub fn launcher_app_at(
     launcher: &Launcher,
     area: Rect,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     p: Point,
 ) -> Option<usize> {
     let filtered = launcher.visible_apps(apps);
@@ -6555,7 +6761,7 @@ pub fn launcher_app_rect(
     launcher: &Launcher,
     area: Rect,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     index: usize,
 ) -> Option<Rect> {
     let target = apps.get(index)?;
@@ -6616,7 +6822,7 @@ pub fn launcher_scroll_max(
     launcher: &Launcher,
     area: Rect,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
 ) -> f64 {
     let entries = launcher.entries(apps);
     let content = launcher_content(apps, launcher, area, theme, text);
@@ -6629,7 +6835,7 @@ pub fn ensure_selection_visible(
     launcher: &mut Launcher,
     area: Rect,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
 ) {
     let entries = launcher.entries(apps);
     let Some(index) = launcher.selected_entry_index(&entries) else {
@@ -6671,10 +6877,11 @@ fn paint_launcher_brand(ctx: &mut PaintCtx, launcher: &Launcher, r: &LauncherRec
         weight::BOLD,
         t.colors.text,
     );
+    let applications = launcher.tr("Applications");
     ctx.label_left(
         moon.right() + 10.0,
         cy + 12.0,
-        &tr("Applications"),
+        &applications,
         t.typography.caption.size,
         weight::NORMAL,
         t.colors.dim_text,
@@ -6757,6 +6964,7 @@ fn paint_launcher_categories(
     hover: &Hover,
 ) {
     let t = *ctx.theme;
+    let i18n = launcher.i18n.borrow();
     let filtered = launcher.filter_apps(apps);
     let cap = t.typography.caption.size;
     let count_sz = (cap - 1.0).max(8.0);
@@ -6823,7 +7031,7 @@ fn paint_launcher_categories(
         }
 
         let label = ellipsize(
-            &category.label(),
+            &category.label(&i18n),
             rect.width() - 8.0,
             cap,
             if active { weight::BOLD } else { weight::NORMAL },
@@ -6853,17 +7061,13 @@ pub fn paint_launcher(
     area: Rect,
 ) {
     let t = *ctx.theme;
+    let i18n = launcher.i18n.borrow();
     let chips = launcher.chips(apps);
-    let r = launcher_rects(area, &t, ctx.text, &chips);
+    let r = launcher_rects(area, &t, ctx.text, &chips, &i18n);
 
-    ctx.scene
-        .fill_rounded_rect(area, t.radius.large, t.colors.card_bg);
-    // Launcher jest celowo płaski: ta sama powierzchnia i obwódka co w
-    // pozostałych elementach libLuny, bez szkła, poświat i dekoracyjnych tekstur.
-    ctx.scene
-        .stroke_rounded_rect(area, t.radius.large, 1.0, t.colors.border);
+    Surface::card().paint(ctx, area);
 
-    paint_launcher_search(ctx, launcher, &r, hover);
+    paint_launcher_search(ctx, launcher, &r, hover, &i18n);
 
     // ── Chipy kategorii ──
     let cap = t.typography.caption.size;
@@ -6900,7 +7104,7 @@ pub fn paint_launcher(
             },
         );
         let label = ellipsize(
-            &category.label(),
+            &category.label(&i18n),
             (rect.width() - 38.0).max(0.0),
             cap,
             weight::MEDIUM,
@@ -6937,10 +7141,11 @@ pub fn paint_launcher(
             Rect::from_xywh(c.x - 14.0, c.y - 34.0, 28.0, 28.0),
             t.colors.accent.scale_alpha(0.85),
         );
+        let no_results = i18n.tr("No results").to_owned();
         ctx.label_center(
             c.x,
             c.y + 24.0,
-            &tr("No results"),
+            &no_results,
             t.typography.body.size,
             weight::MEDIUM,
             t.colors.dim_text,
@@ -6961,6 +7166,7 @@ pub fn paint_launcher(
                         selected == Some(index),
                         launcher.hover == Some(index),
                         icon_theme,
+                        &i18n,
                     ),
                 }
             }
@@ -6969,7 +7175,7 @@ pub fn paint_launcher(
     }
     ctx.scene.pop_clip();
 
-    paint_launcher_footer_spotlight(ctx, r.footer);
+    paint_launcher_footer_spotlight(ctx, r.footer, &i18n);
 }
 
 fn paint_launcher_search(
@@ -6977,12 +7183,12 @@ fn paint_launcher_search(
     launcher: &Launcher,
     r: &LauncherRects,
     hover: &Hover,
+    i18n: &LunaI18n,
 ) {
     let t = *ctx.theme;
     let radius = 12.0;
     let focused = launcher.caret_visible || !launcher.search.is_empty();
-    ctx.scene
-        .fill_rounded_rect(r.search, radius, t.colors.view_bg);
+    Surface::view().bordered(false).paint(ctx, r.search);
     // Miękka akcentowa aureola fokusu.
     ctx.scene.stroke_rounded_rect(
         r.search,
@@ -7023,10 +7229,11 @@ fn paint_launcher_search(
                 t.colors.accent,
             );
         }
+        let placeholder = i18n.tr("Search applications or files…").to_owned();
         ctx.label_left(
             text_x + 6.0,
             r.search.center().y,
-            &tr("Search applications or files…"),
+            &placeholder,
             t.typography.body.size,
             weight::NORMAL,
             t.colors.dim_text,
@@ -7116,6 +7323,7 @@ fn paint_launcher_entry(
     selected: bool,
     hovered: bool,
     icon_theme: IconTheme,
+    i18n: &LunaI18n,
 ) {
     let t = *ctx.theme;
     if selected || hovered {
@@ -7132,7 +7340,6 @@ fn paint_launcher_entry(
                 1.0,
                 t.colors.accent.scale_alpha(0.40),
             );
-            // Pionowy akcent przy lewej krawędzi zaznaczonego wiersza.
             let bar = Rect::from_xywh(rect.x() + 3.0, rect.center().y - 13.0, 3.0, 26.0);
             ctx.scene.fill_rounded_rect(bar, 1.5, t.colors.accent);
         }
@@ -7168,7 +7375,7 @@ fn paint_launcher_entry(
             None,
             name.clone(),
             dir.clone(),
-            Some(tr("File")),
+            Some(i18n.tr("File").to_owned()),
             None,
             t.colors.view_bg,
             t.colors.text,
@@ -7176,7 +7383,7 @@ fn paint_launcher_entry(
         LauncherEntry::Calculator { expression, result } => (
             IconName::Calculator,
             None,
-            tr("Calculator"),
+            i18n.tr("Calculator").to_owned(),
             expression.clone(),
             None,
             Some(format!("= {result}")),
@@ -7186,9 +7393,9 @@ fn paint_launcher_entry(
         LauncherEntry::OpenUrl { url } => (
             IconName::Globe,
             None,
-            tr("Open website"),
+            i18n.tr("Open website").to_owned(),
             url.clone(),
-            Some(tr("Web")),
+            Some(i18n.tr("Web").to_owned()),
             None,
             t.colors.accent.scale_alpha(0.14),
             t.colors.accent,
@@ -7196,9 +7403,9 @@ fn paint_launcher_entry(
         LauncherEntry::SearchWeb { query, .. } => (
             IconName::Search,
             None,
-            tr("Search the web"),
+            i18n.tr("Search the web").to_owned(),
             query.clone(),
-            Some(tr("Web")),
+            Some(i18n.tr("Web").to_owned()),
             None,
             t.colors.accent.scale_alpha(0.14),
             t.colors.accent,
@@ -7308,7 +7515,7 @@ fn friendly_category(app: &App) -> String {
         "System" | "Settings" => "System",
         _ => "Other",
     };
-    tr(key)
+    app.tr(key)
 }
 
 fn file_icon(name: &str) -> IconName {
@@ -7325,7 +7532,7 @@ fn file_icon(name: &str) -> IconName {
     }
 }
 
-fn paint_launcher_footer_spotlight(ctx: &mut PaintCtx, footer: Rect) {
+fn paint_launcher_footer_spotlight(ctx: &mut PaintCtx, footer: Rect, i18n: &LunaI18n) {
     let t = *ctx.theme;
     let cap = t.typography.caption.size;
     ctx.scene.fill_rect(
@@ -7334,9 +7541,9 @@ fn paint_launcher_footer_spotlight(ctx: &mut PaintCtx, footer: Rect) {
     );
 
     let hints = [
-        ("↑ ↓", tr("Navigate")),
-        ("↵", tr("Run")),
-        ("Esc", tr("Close launcher")),
+        ("↑ ↓", i18n.tr("Navigate").to_owned()),
+        ("↵", i18n.tr("Run").to_owned()),
+        ("Esc", i18n.tr("Close launcher").to_owned()),
     ];
     let mut x = footer.x() + 4.0;
     for (key, label) in hints {
@@ -7398,8 +7605,9 @@ fn paint_launcher_legacy(
     area: Rect,
 ) {
     let t = *ctx.theme;
+    let i18n = launcher.i18n.borrow();
     let chips = launcher.chips(apps);
-    let r = launcher_rects(area, &t, ctx.text, &chips);
+    let r = launcher_rects(area, &t, ctx.text, &chips, &i18n);
 
     ctx.scene
         .fill_rounded_rect(area, t.radius.large, t.colors.card_bg);
@@ -7412,9 +7620,9 @@ fn paint_launcher_legacy(
     let filtered = launcher.visible_apps(apps);
     let searching = !launcher.search.trim().is_empty();
     let title = if searching {
-        tr("Search results")
+        i18n.tr("Search results").to_owned()
     } else {
-        launcher.category.label()
+        launcher.category.label(&i18n)
     };
     ctx.label_left(
         r.header.x(),
@@ -7450,8 +7658,9 @@ fn paint_launcher_legacy(
     let hint_x = count_rect.right() + t.spacing.lg;
     let hint_max = r.header.right() - t.spacing.sm - hint_x;
     if !searching && hint_max > 40.0 {
+        let hint_text = i18n.tr("Right-click for options").to_owned();
         let hint = ellipsize(
-            &tr("Right-click for options"),
+            &hint_text,
             hint_max,
             t.typography.caption.size,
             weight::NORMAL,
@@ -7508,10 +7717,11 @@ fn paint_launcher_legacy(
                 t.colors.accent,
             );
         }
+        let placeholder = i18n.tr("Search applications…").to_owned();
         ctx.label_left(
             search_x + 6.0,
             r.search.center().y,
-            &tr("Search applications…"),
+            &placeholder,
             t.typography.body.size,
             weight::NORMAL,
             t.colors.dim_text,
@@ -7602,10 +7812,11 @@ fn paint_launcher_legacy(
             Rect::from_xywh(c.x - 15.0, c.y - 39.0, 30.0, 30.0),
             t.colors.accent.scale_alpha(0.85),
         );
+        let empty_label = i18n.tr("No applications found").to_owned();
         ctx.label_center(
             c.x,
             c.y + 22.0,
-            &tr("No applications found"),
+            &empty_label,
             t.typography.body.size,
             weight::MEDIUM,
             t.colors.dim_text,
@@ -8284,15 +8495,17 @@ mod security_ui_tests {
         let mut scene = Scene::new();
         let mut ctx = PaintCtx::new(&mut scene, &theme, &text);
         let layout = security_dialog_layout(Size::new(1280.0, 680.0), &theme);
+        let i18n = crate::i18n::new("en");
         paint_security_dialog(
             &mut ctx,
             layout,
             IconName::Globe,
             "Firefox",
-            &tr("Network"),
+            i18n.tr("Network"),
             "Firefox chce wysyłać dane poza ten komputer",
             Some("1.1.1.1:443"),
             Some(SecurityChoice::Allow),
+            &i18n,
         );
         assert!(!scene.is_empty());
 
@@ -8354,21 +8567,22 @@ mod security_ui_tests {
         let mut scene = Scene::new();
         let mut ctx = PaintCtx::new(&mut scene, &theme, &text);
         let layout = security_details_layout(Size::new(1280.0, 680.0), &theme, 2);
+        let i18n = crate::i18n::new("en");
         let rows = [
             SecurityDetailRow {
                 icon: IconName::Microphone,
                 app: "Firefox",
-                capability: &tr("Microphone"),
+                capability: i18n.tr("Microphone"),
                 remote: None,
-                status: &tr("Allowed"),
+                status: i18n.tr("Allowed"),
                 color: theme.colors.dim_text,
             },
             SecurityDetailRow {
                 icon: IconName::Globe,
                 app: "Zed",
-                capability: &tr("Remote server"),
+                capability: i18n.tr("Remote server"),
                 remote: Some("1.1.1.1:443"),
-                status: &tr("Awaiting consent"),
+                status: i18n.tr("Awaiting consent"),
                 color: theme.colors.accent,
             },
         ];
@@ -8376,9 +8590,10 @@ mod security_ui_tests {
             &mut ctx,
             &layout,
             &rows,
-            &tr("No activity"),
-            &tr("Dismiss"),
+            i18n.tr("No activity"),
+            i18n.tr("Dismiss"),
             true,
+            &i18n,
         );
         assert!(!scene.is_empty());
     }
@@ -8581,7 +8796,8 @@ mod tests {
             // Podgląd pokazuje hover na kafelku Wi-Fi (spójny z resztą motywu).
             let mut hover = Hover::new();
             hover.set_position(quick_layout(qrect, &theme).tiles[0].center());
-            paint_quick_panel(&mut ctx, qrect, &data, &hover);
+            let i18n = crate::i18n::new("en");
+            paint_quick_panel(&mut ctx, qrect, &data, &hover, &i18n);
         }
         let phys = Size::new(size.width * scale, size.height * scale);
         let mut renderer = SoftwareRenderer::new(phys.width as u32, phys.height as u32);
@@ -8672,7 +8888,8 @@ mod tests {
         let apps = App::sample();
         let launcher = Launcher::new();
         let chips = launcher.chips(&apps);
-        let r = launcher_rects(area, &theme, &text, &chips);
+        let i18n = crate::i18n::new("en");
+        let r = launcher_rects(area, &theme, &text, &chips, &i18n);
 
         // Każda kategoria z aplikacjami ma chip i daje się trafić.
         for category in &chips {
@@ -8683,7 +8900,7 @@ mod tests {
             let rect = r.categories[index].1;
             assert!(rect.width() > 0.0, "chip {category:?} ma obszar");
             assert_eq!(
-                launcher_sidebar_at(area, &theme, &text, &chips, rect.center()),
+                launcher_sidebar_at(area, &theme, &text, &chips, rect.center(), &i18n),
                 Some(LauncherSidebarHit::Category(*category))
             );
             // Chipy leżą pod polem wyszukiwania i nad wynikami.
@@ -8772,7 +8989,13 @@ mod tests {
         launcher.scroll = entry_top(&entries, first_app)
             + entry_height(&entries[first_app])
             + entry_gap(&entries[first_app]);
-        let r = launcher_rects(area(), &theme, &text, &launcher.chips(&apps));
+        let r = launcher_rects(
+            area(),
+            &theme,
+            &text,
+            &launcher.chips(&apps),
+            &crate::i18n::new("en"),
+        );
         let top = Point::new(r.content.x() + 5.0, r.content.y() + 5.0);
         assert_eq!(
             launcher_entry_at(&apps, &launcher, area(), &theme, &text, top),
@@ -8794,7 +9017,8 @@ mod tests {
         let area = area();
         let apps = App::sample();
         let chips = Launcher::new().chips(&apps);
-        let r = launcher_rects(area, &theme, &text, &chips);
+        let i18n = crate::i18n::new("en");
+        let r = launcher_rects(area, &theme, &text, &chips, &i18n);
         // Spotlight nie ma bocznego paska ani przycisków zasilania.
         assert_eq!(r.sidebar, Rect::ZERO);
         assert_eq!(r.switcher, Rect::ZERO);
@@ -8804,18 +9028,21 @@ mod tests {
         assert!(r.search.y() < r.categories[1].1.y());
         assert!(r.content.y() > r.search.bottom());
         assert!(r.footer.bottom() <= area.bottom());
-        assert!(launcher_sidebar_at(area, &theme, &text, &chips, r.search.center()).is_none());
+        assert!(
+            launcher_sidebar_at(area, &theme, &text, &chips, r.search.center(), &i18n).is_none()
+        );
     }
 
     #[test]
     fn category_filter_narrows_the_app_list() {
+        let i18n = crate::i18n::new("en");
         let apps = App::sample();
         let mut launcher = Launcher::new();
 
         launcher.category = LauncherCategory::Multimedia;
         let visible = launcher.visible_apps(&apps);
         assert!(!visible.is_empty());
-        assert!(visible.iter().all(|a| a.name == tr("Player")));
+        assert!(visible.iter().all(|a| a.name == i18n.tr("Player")));
 
         launcher.category = LauncherCategory::System;
         assert!(launcher.visible_apps(&apps).len() > 4);
@@ -8828,6 +9055,7 @@ mod tests {
 
     #[test]
     fn empty_view_splits_frequent_and_all_apps() {
+        let i18n = crate::i18n::new("en");
         let apps = App::sample();
         let mut launcher = Launcher::new();
         launcher.remember_used(&apps[3]);
@@ -8836,14 +9064,14 @@ mod tests {
 
         assert!(matches!(
             &entries[0],
-            LauncherEntry::Section(label) if label == &tr("Frequently used")
+            LauncherEntry::Section(label) if label == &i18n.tr("Frequently used").to_owned()
         ));
         // Najnowsza aplikacja pierwsza.
         assert!(matches!(entries[1], LauncherEntry::App { index } if index == 5));
         assert!(matches!(entries[2], LauncherEntry::App { index } if index == 3));
         assert!(matches!(
             &entries[3],
-            LauncherEntry::Section(label) if label == &tr("All applications")
+            LauncherEntry::Section(label) if label == &i18n.tr("All applications").to_owned()
         ));
 
         let listed: Vec<usize> = entries
@@ -8866,12 +9094,13 @@ mod tests {
 
     #[test]
     fn empty_view_without_history_lists_all_apps_once() {
+        let i18n = crate::i18n::new("en");
         let apps = App::sample();
         let launcher = Launcher::new();
         let entries = launcher.entries(&apps);
         assert!(matches!(
             &entries[0],
-            LauncherEntry::Section(label) if label == &tr("Applications")
+            LauncherEntry::Section(label) if label == &i18n.tr("Applications").to_owned()
         ));
         let apps_listed = entries
             .iter()
@@ -8974,7 +9203,13 @@ mod tests {
         assert_ne!(hover, 0, "indeks w pełnej liście musi różnić się od 0");
 
         // Kafel pod kursorem (lewy górny) to właśnie Terminal…
-        let r = launcher_rects(area(), &theme, &text, &launcher.chips(&apps));
+        let r = launcher_rects(
+            area(),
+            &theme,
+            &text,
+            &launcher.chips(&apps),
+            &crate::i18n::new("en"),
+        );
         let p = Point::new(r.content.x() + 5.0, r.content.y() + 5.0);
         let hit = launcher_app_at(&apps, &launcher, area(), &theme, &text, p).unwrap();
         assert_eq!(hit, hover);
@@ -8999,7 +9234,13 @@ mod tests {
                 hover: None,
                 ..Launcher::default()
             };
-            let r = launcher_rects(area(), &theme, &text, &launcher.chips(&apps));
+            let r = launcher_rects(
+                area(),
+                &theme,
+                &text,
+                &launcher.chips(&apps),
+                &crate::i18n::new("en"),
+            );
             // Punkt wnętrza znanej pozycji (pierwszy kafel/wiersz, albo środek wybranej karty).
             let (p, expected) = match view {
                 LauncherView::Grid | LauncherView::List => {
@@ -9082,7 +9323,7 @@ mod tests {
         let ur = user_rect(bar, &theme, &text, &st);
         assert!(bar.contains(ur.center()));
 
-        let items = crate::power::items();
+        let items = crate::power::items(&crate::i18n::new("en"));
         let srect = session_menu_rect(bar, &theme);
         assert_eq!(
             session_item_at(bar, &theme, Point::new(srect.x() + 10.0, srect.y() + 20.0)),
@@ -9095,7 +9336,7 @@ mod tests {
         let theme = Theme::dark();
         let bar = Rect::from_xywh(0.0, 0.0, 1280.0, THICKNESS);
         let menu = session_menu_rect(bar, &theme);
-        let items = crate::power::items();
+        let items = crate::power::items(&crate::i18n::new("en"));
         assert_eq!(items.len(), crate::power::ITEM_COUNT);
         for (i, item) in items.iter().enumerate() {
             let p = Point::new(
@@ -9215,6 +9456,7 @@ mod tests {
             &events,
             "PL",
             true,
+            &crate::i18n::new("en"),
         );
         assert!(
             scene.len() > 20,
@@ -9279,13 +9521,14 @@ mod tests {
         let rect = notification_center_rect(bar, &theme, notes.history_len());
         let mut scene = Scene::new();
         let mut ctx = PaintCtx::new(&mut scene, &theme, &text);
-        paint_notification_center(&mut ctx, rect, notes.history(), false, Some(0));
+        let i18n = crate::i18n::new("en");
+        paint_notification_center(&mut ctx, rect, notes.history(), false, Some(0), &i18n);
         assert!(scene.len() > 12, "historia powinna narysować wiersze");
 
         let empty = Notifications::new();
         let mut scene = Scene::new();
         let mut ctx = PaintCtx::new(&mut scene, &theme, &text);
-        paint_notification_center(&mut ctx, rect, empty.history(), true, None);
+        paint_notification_center(&mut ctx, rect, empty.history(), true, None, &i18n);
         assert!(scene.len() > 5, "pusty stan też jest rysowany");
     }
 
@@ -9459,7 +9702,14 @@ mod tests {
         let text = TextEngine::system();
         let area = Rect::from_xywh(100.0, 60.0, LAUNCHER_W, LAUNCHER_H);
         let apps = App::sample();
-        let content = launcher_rects(area, &theme, &text, &Launcher::new().chips(&apps)).content;
+        let content = launcher_rects(
+            area,
+            &theme,
+            &text,
+            &Launcher::new().chips(&apps),
+            &crate::i18n::new("en"),
+        )
+        .content;
         let probe = Rect::from_xywh(content.x() + 8.0, content.y() + 8.0, 8.0, 8.0).center();
 
         let mut l = Launcher::new();
@@ -9742,7 +9992,7 @@ pub fn burger_rect_v(bar: Rect, theme: &Theme) -> Rect {
 }
 
 /// Zegar pod burgerem (w pionie pokazujemy samą godzinę — data się nie mieści).
-pub fn clock_rect_v(bar: Rect, theme: &Theme, text: &TextEngine, state: &PanelState) -> Rect {
+pub fn clock_rect_v(bar: Rect, theme: &Theme, text: &dyn TextLayout, state: &PanelState) -> Rect {
     let size = theme.typography.caption.size;
     let clock = state.clock.clone();
     let w = text.measure(&clock, size, weight::MEDIUM).width;
@@ -10125,7 +10375,7 @@ pub fn clock_rect_at(
     bar: Rect,
     position: PanelPosition,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     state: &PanelState,
 ) -> Rect {
     if position.is_vertical() {
@@ -10160,7 +10410,7 @@ pub fn workspace_rects_at(
     bar: Rect,
     position: PanelPosition,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     state: &PanelState,
 ) -> Vec<Rect> {
     if position.is_vertical() {
@@ -10175,7 +10425,7 @@ pub fn workspace_at_at(
     bar: Rect,
     position: PanelPosition,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     state: &PanelState,
     p: Point,
 ) -> Option<usize> {
@@ -10196,7 +10446,7 @@ pub fn task_rects_at(
     bar: Rect,
     position: PanelPosition,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     state: &PanelState,
 ) -> Vec<Rect> {
     if position.is_vertical() {
@@ -10212,7 +10462,7 @@ pub fn task_at_at(
     bar: Rect,
     position: PanelPosition,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     state: &PanelState,
     p: Point,
 ) -> Option<usize> {
@@ -10234,7 +10484,7 @@ pub fn toggle_rects_at(
     bar: Rect,
     position: PanelPosition,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     state: &PanelState,
 ) -> Vec<Rect> {
     if position.is_vertical() {
@@ -10249,7 +10499,7 @@ pub fn security_chip_rect_at(
     bar: Rect,
     position: PanelPosition,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     state: &PanelState,
 ) -> Option<Rect> {
     if position.is_vertical() {
@@ -10265,7 +10515,7 @@ pub fn tray_layout_at(
     bar: Rect,
     position: PanelPosition,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     state: &PanelState,
 ) -> TrayLayout {
     if position.is_vertical() {
@@ -10280,7 +10530,7 @@ pub fn tray_at_at(
     bar: Rect,
     position: PanelPosition,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     state: &PanelState,
     p: Point,
 ) -> Option<TrayHit> {
@@ -10366,7 +10616,7 @@ pub fn calendar_popup_rect_at(
     bar: Rect,
     position: PanelPosition,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     state: &PanelState,
 ) -> Rect {
     if position.is_vertical() {
@@ -10381,7 +10631,7 @@ pub fn wifi_popup_rect_at(
     bar: Rect,
     position: PanelPosition,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     state: &PanelState,
 ) -> Rect {
     if position.is_vertical() {
@@ -10475,7 +10725,7 @@ pub fn tray_menu_rect_at(
     bar: Rect,
     position: PanelPosition,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     state: &PanelState,
 ) -> Rect {
     if position.is_vertical() {
@@ -10498,7 +10748,7 @@ pub fn tray_menu_hit_at(
     bar: Rect,
     position: PanelPosition,
     theme: &Theme,
-    text: &TextEngine,
+    text: &dyn TextLayout,
     state: &PanelState,
     p: Point,
 ) -> Option<usize> {
@@ -10749,6 +10999,7 @@ mod panel_edge_tests {
                 Some("FH_LG6121F_5G_A33E70_BARDZO_DLUGI"),
                 &networks,
                 &Hover::new(),
+                &crate::i18n::new("en"),
             );
         }
 

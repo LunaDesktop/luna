@@ -16,11 +16,13 @@
 //! `allow`/`deny` zapisują `~/.config/luna/security.conf`; decyzje z modala
 //! w powłoce trafiają do daemona przez `$XDG_RUNTIME_DIR/luna-security/decision`.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Error;
 use std::ffi::CString;
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -45,8 +47,8 @@ extern "C" fn on_stop(_: libc::c_int) {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    libluna_i18n::set_locale(libluna_i18n::preferred_locale());
-    libluna_i18n::load_catalogs_from_dirs();
+    // Daemon i CLI trzymają własną instancję i18n (język sesji z `locale.conf`).
+    let _i18n = Rc::new(RefCell::new(luna::i18n::from_config()));
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {

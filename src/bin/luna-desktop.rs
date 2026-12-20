@@ -14,17 +14,19 @@
 //!
 //! Uruchom: `cargo run -p luna --bin luna-desktop`.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use libluna_core::desktop::{self, DesktopEntry, DesktopItemKind, DesktopSettings};
 use libluna_core::{
     ButtonState, Event, PanelSettings, Point, PointerButton, Rect, ScrollEvent, Size, Theme,
 };
-use libluna_i18n::tr;
+use libluna_i18n::LunaI18n;
 use libluna_platform::{run, AppConfig, Frame, InputRegion, LayerConfig};
-use libluna_render::TextEngine;
+use libluna_render::TextLayout;
 use libluna_widgets::PaintCtx;
 use luna::desktop as view;
 use luna::panel::{self, THICKNESS};
@@ -70,6 +72,8 @@ struct Press {
 }
 
 struct DesktopApp {
+    /// Instancja tłumaczeń pulpitu.
+    i18n: Rc<RefCell<LunaI18n>>,
     /// Indeks monitora tej instancji (z `LUNA_OUTPUT`); wybiera foldery i pozycje.
     ///
     /// Monitor index for this instance (from `LUNA_OUTPUT`); selects folders and positions.
@@ -99,7 +103,13 @@ struct DesktopApp {
 }
 
 impl DesktopApp {
+    /// Domyślny pulpit (testy) — angielska instancja i18n.
     fn new() -> Self {
+        Self::new_with_i18n(Rc::new(RefCell::new(luna::i18n::new("en"))))
+    }
+
+    /// Pulpit z własną instancją i18n.
+    fn new_with_i18n(i18n: Rc<RefCell<LunaI18n>>) -> Self {
         // Sesja uruchamia po jednej instancji pulpitu na monitor (`LUNA_OUTPUT`).
         //
         // The session launches one desktop instance per monitor (`LUNA_OUTPUT`).
@@ -110,6 +120,7 @@ impl DesktopApp {
         let settings = DesktopSettings::load();
         let state = desktop::load_state_for(output);
         Self {
+            i18n,
             positions: state.positions,
             hidden: state.hidden,
             output,
@@ -127,6 +138,22 @@ impl DesktopApp {
             menu: None,
             drop_hint: None,
         }
+    }
+
+    /// Instancja tłumaczeń pulpitu.
+    fn i18n(&self) -> &Rc<RefCell<LunaI18n>> {
+        &self.i18n
+    }
+
+    /// Tłumaczy klucz w instancji i18n pulpitu.
+    fn tr(&self, key: &str) -> String {
+        self.i18n.borrow().tr(key).to_owned()
+    }
+
+    /// Tłumaczy klucz z podstawieniem `{argumentów}`.
+    #[allow(dead_code)]
+    fn tr_args(&self, key: &str, args: &[(&str, &str)]) -> String {
+        self.i18n.borrow().tr_args(key, args)
     }
 
     /// Obszar siatki (obok paska Luny, z marginesami).
@@ -235,36 +262,36 @@ impl DesktopApp {
         match target.and_then(|i| placed.get(i)) {
             Some(item) => {
                 rows.push(MenuRow {
-                    label: tr("Open"),
+                    label: self.tr("Open"),
                     action: MenuAction::Open,
                 });
                 if item.entry.kind != DesktopItemKind::Dir {
                     rows.push(MenuRow {
-                        label: tr("Show in Files"),
+                        label: self.tr("Show in Files"),
                         action: MenuAction::ShowInFiles,
                     });
                 }
                 rows.push(MenuRow {
                     label: if self.is_shared(item) {
-                        tr("Remove from This Desktop")
+                        self.tr("Remove from This Desktop")
                     } else {
-                        tr("Move to Trash")
+                        self.tr("Move to Trash")
                     },
                     action: MenuAction::Trash,
                 });
             }
             None => {
                 rows.push(MenuRow {
-                    label: tr("New Folder"),
+                    label: self.tr("New Folder"),
                     action: MenuAction::NewFolder,
                 });
                 rows.push(MenuRow {
-                    label: tr("Refresh"),
+                    label: self.tr("Refresh"),
                     action: MenuAction::Refresh,
                 });
                 if !self.hidden.is_empty() {
                     rows.push(MenuRow {
-                        label: tr("Restore Hidden Icons"),
+                        label: self.tr("Restore Hidden Icons"),
                         action: MenuAction::RestoreHidden,
                     });
                 }
@@ -302,7 +329,8 @@ impl DesktopApp {
             }
             MenuAction::NewFolder => {
                 if let Some(folder) = self.folders().first().cloned() {
-                    let _ = view::new_folder(&folder);
+                    let i18n = self.i18n();
+                    let _ = view::new_folder(&folder, &i18n.borrow());
                 }
             }
             MenuAction::Refresh => {}
@@ -494,7 +522,7 @@ fn monitor_count() -> usize {
         .unwrap_or(1)
 }
 
-fn menu_rect(menu: &Menu, size: Size, theme: &Theme, text: &TextEngine) -> Rect {
+fn menu_rect(menu: &Menu, size: Size, theme: &Theme, text: &dyn TextLayout) -> Rect {
     const MIN_W: f64 = 200.0;
     const ROW_H: f64 = 32.0;
     const PAD: f64 = 6.0;
@@ -570,13 +598,14 @@ fn paint_menu(ctx: &mut PaintCtx, menu: &Menu, size: Size, pointer: &Option<Poin
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Wielojęzyczność: ten sam mechanizm co w powłoce i aplikacjach Luny
-    // (język z Ustawień lub ze środowiska sesji).
-    libluna_i18n::set_locale(libluna_i18n::preferred_locale());
-    libluna_i18n::load_catalogs_from_dirs();
+    // Wielojęzyczność: własna instancja i18n pulpitu (język z Ustawień lub środowiska).
+    let i18n = Rc::new(RefCell::new(luna::i18n::from_config()));
+    let title = i18n.borrow().tr("Desktop").to_owned();
+    let poll_i18n = Rc::clone(&i18n);
 
-    let mut app = DesktopApp::new();
-    let config = AppConfig::new(tr("Desktop"))
+    let mut app = DesktopApp::new_with_i18n(i18n);
+    let config = AppConfig::new(title)
+        .poll(move || poll_i18n.borrow_mut().poll_config())
         .app_id("eu.paganlinux.Luna.Desktop")
         .layer(LayerConfig::background("luna-desktop"))
         .transparent(true)

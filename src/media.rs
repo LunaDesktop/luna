@@ -32,11 +32,11 @@ impl Media {
         let info: Arc<Mutex<Option<MediaInfo>>> = Arc::new(Mutex::new(None));
         let writer = Arc::clone(&info);
         std::thread::spawn(move || {
-            let Ok(conn) = zbus::blocking::Connection::session() else {
+            let Some(conn) = crate::dbus::session() else {
                 return;
             };
             loop {
-                let fresh = query(&conn);
+                let fresh = query(conn);
                 if let Ok(mut slot) = writer.lock() {
                     *slot = fresh;
                 }
@@ -56,7 +56,7 @@ impl Media {
 pub fn send(player: &str, method: &'static str) {
     let player = player.to_owned();
     std::thread::spawn(move || {
-        let Ok(conn) = zbus::blocking::Connection::session() else {
+        let Some(conn) = crate::dbus::session() else {
             return;
         };
         let _ = conn.call_method(

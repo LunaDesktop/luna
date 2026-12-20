@@ -4,7 +4,7 @@
 
 use libluna_core::style::weight;
 use libluna_core::Rect;
-use libluna_widgets::{paint_icon, IconName, PaintCtx};
+use libluna_widgets::{paint_icon, IconName, PaintCtx, Surface};
 
 /// Czas wchodzenia (s).
 const FADE_IN: f64 = 0.18;
@@ -75,10 +75,7 @@ impl Osd {
         let pad = t.spacing.lg;
 
         // Tło „pigułki” + obramowanie.
-        ctx.scene
-            .fill_rounded_rect(rect, t.radius.medium, t.colors.card_bg.scale_alpha(a));
-        ctx.scene
-            .stroke_rounded_rect(rect, t.radius.medium, 1.0, t.colors.border.scale_alpha(a));
+        Surface::card().paint_with_alpha(ctx, rect, a);
 
         // Ikona w kwadracie akcentu.
         let icon = Rect::from_xywh(rect.x() + pad, cy - 20.0, 40.0, 40.0);

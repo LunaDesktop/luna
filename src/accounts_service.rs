@@ -73,7 +73,7 @@ pub fn validate_password(password: &str) -> Result<(), String> {
 /// Nie używamy `PATH`: helper działa jako root, więc `chpasswd`/`useradd`
 /// muszą być root-owned i niepodmienialne przez użytkownika.
 fn trusted_program(name: &str) -> Result<String, String> {
-    libluna_core::trusted::trusted_program(name)
+    libluna_services::trusted::trusted_program(name)
         .map(|path| path.display().to_string())
         .ok_or_else(|| {
             format!(

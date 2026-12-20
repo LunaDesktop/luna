@@ -10,7 +10,7 @@ use std::process::Command;
 
 use libluna_core::desktop::{DesktopEntry, DesktopItemKind, DesktopPositions, DesktopSettings};
 use libluna_core::{Color, Point, Rect, Theme};
-use libluna_i18n::tr;
+use libluna_i18n::LunaI18n;
 use libluna_widgets::{paint_icon, IconName, PaintCtx};
 
 /// Odstęp ikony od górnej krawędzi komórki.
@@ -238,7 +238,7 @@ pub fn paint(
 }
 
 /// Skraca napis do szerokości (`…` na końcu).
-fn ellipsize(text: &str, max_w: f64, size: f64, engine: &libluna_render::TextEngine) -> String {
+fn ellipsize(text: &str, max_w: f64, size: f64, engine: &dyn libluna_render::TextLayout) -> String {
     if engine
         .measure(text, size, libluna_core::style::weight::NORMAL)
         .width
@@ -359,9 +359,9 @@ fn spawn(program: &str, args: &[&std::ffi::OsStr]) -> bool {
 }
 
 /// Nowy folder o unikalnej nazwie („Nowy folder”, „Nowy folder 2”, …).
-pub fn new_folder(dir: &Path) -> Option<PathBuf> {
+pub fn new_folder(dir: &Path, i18n: &LunaI18n) -> Option<PathBuf> {
     let _ = std::fs::create_dir_all(dir);
-    let base = tr("New Folder");
+    let base = i18n.tr("New Folder").to_owned();
     for n in 1..100 {
         let name = if n == 1 {
             base.clone()

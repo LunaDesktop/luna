@@ -1,7 +1,9 @@
 //! `luna-polkit` — demon agenta uwierzytelniania Polkit dla środowiska Luna.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::error::Error;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,8 +13,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let _ = libluna_core::runtime::ensure_runtime_dir();
 
     // Język z Ustawień Luny — okno autoryzacji ma być w języku sesji.
-    libluna_i18n::set_locale(libluna_i18n::preferred_locale());
-    libluna_i18n::load_catalogs_from_dirs();
+    let i18n = Rc::new(RefCell::new(luna::i18n::from_config()));
 
     println!("luna-polkit: start agenta uwierzytelniania Polkit");
     let pending: Arc<Mutex<VecDeque<AuthRequest>>> = Arc::new(Mutex::new(VecDeque::new()));
@@ -54,9 +55,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         // wysyła `AuthenticationAgentResponse` — nie robimy tego drugi raz.
         let user = req.user.clone();
         let cookie = req.cookie.clone();
-        let result = show_dialog(&req, move |password| {
-            verify_agent_request(&user, &cookie, password)
-        });
+        let verify_i18n = i18n.borrow().clone();
+        let result = show_dialog(
+            &req,
+            move |password| verify_agent_request(&user, &cookie, password, &verify_i18n),
+            Rc::clone(&i18n),
+        );
         // Odblokowuje `BeginAuthentication` dokładnie tego żądania (klucz: cookie).
         ui.complete(&req.cookie);
         match result {

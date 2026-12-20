@@ -7,6 +7,7 @@
 use libluna_core::clock_state::{ClockActivity, TimerActivity};
 use libluna_core::style::weight;
 use libluna_core::{Color, Point, Rect, Size};
+use libluna_i18n::LunaI18n;
 use libluna_widgets::PaintCtx;
 
 use crate::panel::THICKNESS;
@@ -62,7 +63,14 @@ fn row_count(activity: &ClockActivity, now: i64) -> usize {
 }
 
 /// Rysuje widget i zwraca jego prostokąt.
-pub fn paint(ctx: &mut PaintCtx, rect: Rect, activity: &ClockActivity, now: i64, hovered: bool) {
+pub fn paint(
+    ctx: &mut PaintCtx,
+    rect: Rect,
+    activity: &ClockActivity,
+    now: i64,
+    hovered: bool,
+    i18n: &LunaI18n,
+) {
     let theme = *ctx.theme;
     let colors = theme.colors;
 
@@ -85,7 +93,7 @@ pub fn paint(ctx: &mut PaintCtx, rect: Rect, activity: &ClockActivity, now: i64,
     let mut y = rect.y() + PAD;
     if let Some(timer) = &activity.timer {
         if timer.is_active(now) {
-            paint_timer_row(ctx, rect, y, timer, now);
+            paint_timer_row(ctx, rect, y, timer, now, i18n);
             y += ROW_H;
         }
     }
@@ -96,7 +104,7 @@ pub fn paint(ctx: &mut PaintCtx, rect: Rect, activity: &ClockActivity, now: i64,
                 ctx,
                 rect,
                 y,
-                &libluna_i18n::tr("Stopwatch"),
+                i18n.tr("Stopwatch"),
                 &format_duration(secs),
                 colors.accent,
                 None,
@@ -105,7 +113,14 @@ pub fn paint(ctx: &mut PaintCtx, rect: Rect, activity: &ClockActivity, now: i64,
     }
 }
 
-fn paint_timer_row(ctx: &mut PaintCtx, card: Rect, y: f64, timer: &TimerActivity, now: i64) {
+fn paint_timer_row(
+    ctx: &mut PaintCtx,
+    card: Rect,
+    y: f64,
+    timer: &TimerActivity,
+    now: i64,
+    i18n: &LunaI18n,
+) {
     let theme = *ctx.theme;
     let finished = timer.remaining_at(now) == 0;
     let color = if finished {
@@ -114,16 +129,16 @@ fn paint_timer_row(ctx: &mut PaintCtx, card: Rect, y: f64, timer: &TimerActivity
         theme.colors.accent
     };
     let label = if finished {
-        libluna_i18n::tr("Timer finished")
+        i18n.tr("Timer finished")
     } else {
-        libluna_i18n::tr("Timer")
+        i18n.tr("Timer")
     };
     let remaining = timer.remaining_at(now);
     paint_row(
         ctx,
         card,
         y,
-        &label,
+        label,
         &format_duration(remaining),
         color,
         Some(timer.progress(now)),
@@ -252,7 +267,14 @@ mod tests {
         let rect = visible_rect(Size::new(1920.0, 680.0), &activity, 1_100).unwrap();
         let mut scene = Scene::new();
         let mut ctx = PaintCtx::new(&mut scene, &theme, &text);
-        paint(&mut ctx, rect, &activity, 1_100, true);
+        paint(
+            &mut ctx,
+            rect,
+            &activity,
+            1_100,
+            true,
+            &crate::i18n::new("en"),
+        );
         assert!(scene.len() > 8, "widget powinien narysować oba wiersze");
     }
 }

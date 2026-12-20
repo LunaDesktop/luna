@@ -7,6 +7,8 @@
 
 use std::process::Command;
 
+use libluna_i18n::LunaI18n;
+
 /// Akcja pozycji menu zasilania.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerAction {
@@ -28,6 +30,15 @@ pub enum PowerAction {
 /// dodanie pozycji wymaga jej zwiększenia (pilnuje tego test `items_match_count`).
 pub const ITEM_COUNT: usize = 5;
 
+/// Kolejność akcji w menu sesji (spójna z [`items`]).
+pub const ACTIONS: [PowerAction; ITEM_COUNT] = [
+    PowerAction::Settings,
+    PowerAction::Lock,
+    PowerAction::Logout,
+    PowerAction::Reboot,
+    PowerAction::PowerOff,
+];
+
 /// Pojedyncza pozycja menu.
 #[derive(Debug, Clone)]
 pub struct PowerItem {
@@ -36,26 +47,26 @@ pub struct PowerItem {
 }
 
 /// Pozycje menu (z lokalizacją).
-pub fn items() -> Vec<PowerItem> {
+pub fn items(i18n: &LunaI18n) -> Vec<PowerItem> {
     vec![
         PowerItem {
-            label: libluna_i18n::tr("Settings"),
+            label: i18n.tr("Settings").to_owned(),
             action: PowerAction::Settings,
         },
         PowerItem {
-            label: libluna_i18n::tr("Lock screen"),
+            label: i18n.tr("Lock screen").to_owned(),
             action: PowerAction::Lock,
         },
         PowerItem {
-            label: libluna_i18n::tr("Log out"),
+            label: i18n.tr("Log out").to_owned(),
             action: PowerAction::Logout,
         },
         PowerItem {
-            label: libluna_i18n::tr("Restart"),
+            label: i18n.tr("Restart").to_owned(),
             action: PowerAction::Reboot,
         },
         PowerItem {
-            label: libluna_i18n::tr("Shut down"),
+            label: i18n.tr("Shut down").to_owned(),
             action: PowerAction::PowerOff,
         },
     ]
@@ -177,12 +188,14 @@ mod tests {
 
     #[test]
     fn items_match_count() {
-        assert_eq!(items().len(), ITEM_COUNT);
+        let i18n = crate::i18n::new("pl");
+        assert_eq!(items(&i18n).len(), ITEM_COUNT);
     }
 
     #[test]
     fn menu_has_logout_reboot_poweroff() {
-        let actions: Vec<_> = items().iter().map(|i| i.action).collect();
+        let i18n = crate::i18n::new("pl");
+        let actions: Vec<_> = items(&i18n).iter().map(|i| i.action).collect();
         assert_eq!(
             actions,
             vec![

@@ -10,8 +10,8 @@ use std::path::PathBuf;
 
 use libluna_core::style::weight;
 use libluna_core::{config, Point, Rect, Theme};
-use libluna_render::TextEngine;
-use libluna_widgets::{paint_icon, IconName, PaintCtx};
+use libluna_render::TextLayout;
+use libluna_widgets::{paint_icon, IconName, PaintCtx, Surface};
 
 use crate::panel::ellipsize;
 
@@ -388,7 +388,7 @@ impl Notifications {
         area: Rect,
         i: usize,
         theme: &Theme,
-        text: &TextEngine,
+        text: &dyn TextLayout,
     ) -> Vec<Rect> {
         let Some((n, _)) = self.items.get(i) else {
             return Vec::new();
@@ -416,7 +416,7 @@ impl Notifications {
         area: Rect,
         p: Point,
         theme: &Theme,
-        text: &TextEngine,
+        text: &dyn TextLayout,
     ) -> Option<(usize, usize)> {
         for i in (0..self.items.len()).rev() {
             if let Some(k) = self
@@ -463,14 +463,7 @@ impl Notifications {
             rect = Rect::from_xywh(rect.x() + slide, rect.y(), rect.width(), rect.height());
             let a = p as f32;
 
-            ctx.scene
-                .fill_rounded_rect(rect, t.radius.medium, t.colors.card_bg.scale_alpha(a));
-            ctx.scene.stroke_rounded_rect(
-                rect,
-                t.radius.medium,
-                1.0,
-                t.colors.border.scale_alpha(a),
-            );
+            Surface::card().paint_with_alpha(ctx, rect, a);
 
             let pad = t.spacing.md;
             let icon = Rect::from_xywh(rect.x() + pad, rect.y() + pad, 32.0, 32.0);

@@ -60,6 +60,25 @@ pub fn country_from_config(text: &str) -> Option<&'static str> {
     }
 }
 
+/// Czy minutnik ma odegrać dźwięk po zakończeniu (`clock.conf`: `timer_sound`).
+pub fn timer_sound_enabled() -> bool {
+    let text = config_file("clock.conf").and_then(|path| std::fs::read_to_string(path).ok());
+    match text {
+        Some(text) => timer_sound_from_config(&text),
+        None => true,
+    }
+}
+
+/// Wydzielone z [`timer_sound_enabled`] dla testów bez systemu plików.
+pub fn timer_sound_from_config(text: &str) -> bool {
+    for (key, value) in parse_pairs(text) {
+        if key == "timer_sound" {
+            return matches!(value.trim(), "1" | "true" | "yes" | "on");
+        }
+    }
+    true
+}
+
 /// Znacznik czasu pliku — pozwala odświeżyć listę tylko po zmianie.
 pub fn stamp() -> Option<std::time::SystemTime> {
     events_path()
@@ -196,5 +215,13 @@ mod tests {
             country_from_config("country=XX\n"),
             holidays::detect_country()
         );
+    }
+
+    #[test]
+    fn reads_timer_sound_switch_from_clock_config() {
+        assert!(timer_sound_from_config("timer_sound=1\n"));
+        assert!(!timer_sound_from_config("timer_sound=0\n"));
+        assert!(!timer_sound_from_config("timer_sound=false\n"));
+        assert!(timer_sound_from_config(""));
     }
 }

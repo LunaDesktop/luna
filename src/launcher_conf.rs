@@ -103,10 +103,14 @@ pub fn save_from(launcher: &Launcher) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use libluna_i18n::LunaI18n;
     use libluna_widgets::IconName;
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     fn sample_app(key: &str) -> App {
         App {
+            i18n: Rc::new(RefCell::new(crate::i18n::new("en"))),
             icon: IconName::App,
             theme_icon: None,
             name: key.to_owned(),

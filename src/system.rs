@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Stan baterii.
@@ -181,7 +181,7 @@ pub fn watch_system_theme() {
 }
 
 fn sync_system_dark() {
-    let Ok(conn) = zbus::blocking::Connection::session() else {
+    let Some(conn) = crate::dbus::session() else {
         return;
     };
     let Ok(reply) = conn.call_method(
@@ -332,12 +332,57 @@ pub fn toggle_mute() {
 }
 
 /// Ustawia głośność domyślnego wyjścia (w procentach 0..100).
+///
+/// Żądania są kolejkowane i łączone w tle (maks. ~60 Hz), więc przeciąganie
+/// suwaka nie uruchamia procesu `wpctl` na każdy ruch wskaźnika.
 pub fn set_volume(percent: u8) {
+    let percent = percent.min(100);
+    if volume_sender().send(percent).is_err() {
+        apply_volume(percent);
+    }
+}
+
+fn volume_sender() -> &'static mpsc::Sender<u8> {
+    static SENDER: OnceLock<mpsc::Sender<u8>> = OnceLock::new();
+    SENDER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<u8>();
+        let _ = std::thread::Builder::new()
+            .name("luna-volume".to_owned())
+            .spawn(move || volume_worker(rx));
+        tx
+    })
+}
+
+fn volume_worker(rx: mpsc::Receiver<u8>) {
+    const MIN_INTERVAL: Duration = Duration::from_millis(16);
+    let mut last: Option<Instant> = None;
+    while let Ok(mut value) = rx.recv() {
+        if let Some(last) = last {
+            let wait = MIN_INTERVAL.saturating_sub(last.elapsed());
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
+            }
+        }
+        // Zjadamy wszystkie zaległe wartości — liczy się najnowsza.
+        while let Ok(next) = rx.try_recv() {
+            value = next;
+        }
+        apply_volume(value);
+        last = Some(Instant::now());
+    }
+}
+
+fn apply_volume(percent: u8) {
     let p = (percent as f64) / 100.0;
-    spawn_cmd(
-        "wpctl",
-        &["set-volume", "@DEFAULT_AUDIO_SINK@", &format!("{p:.2}")],
-    );
+    // Wołane wyłącznie z wątku `luna-volume`. Czekamy na zakończenie `wpctl`,
+    // żeby kolejne wartości nie biegły równolegle i nie nadpisywały się poza
+    // kolejnością (co objawia się przeskakiwaniem głośności).
+    let _ = Command::new("wpctl")
+        .env("LC_ALL", "C")
+        .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &format!("{p:.2}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 /// Zmienia głośność o `delta` procent (np. +5 lub -5).
