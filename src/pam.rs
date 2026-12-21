@@ -85,12 +85,22 @@ struct PamConv {
 
 type PamStart =
     unsafe extern "C" fn(*const c_char, *const c_char, *const PamConv, *mut *mut c_void) -> c_int;
+type PamStartConfdir = unsafe extern "C" fn(
+    *const c_char,
+    *const c_char,
+    *const PamConv,
+    *const c_char,
+    *mut *mut c_void,
+) -> c_int;
 type PamAuthenticate = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type PamEnd = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type PamStrError = unsafe extern "C" fn(*mut c_void, c_int) -> *const c_char;
 
 struct PamLib {
     pam_start: PamStart,
+    /// Dostępne od Linux-PAM 1.4 — pozwala testować stos PAM z katalogiem
+    /// konfiguracji tymczasowej (nie czytając `/etc/pam.d`).
+    pam_start_confdir: Option<PamStartConfdir>,
     pam_authenticate: PamAuthenticate,
     pam_end: PamEnd,
     pam_strerror: PamStrError,
@@ -177,6 +187,7 @@ unsafe fn load() -> Option<PamLib> {
         libc::dlsym(handle, name.as_ptr() as *const c_char)
     };
     let start = symbol("pam_start");
+    let start_confdir = symbol("pam_start_confdir");
     let authenticate = symbol("pam_authenticate");
     let end = symbol("pam_end");
     let strerror = symbol("pam_strerror");
@@ -186,6 +197,8 @@ unsafe fn load() -> Option<PamLib> {
     // SAFETY: symbole `libpam` mają dokładnie te sygnatury z `<security/pam_appl.h>`.
     Some(PamLib {
         pam_start: std::mem::transmute::<*mut c_void, PamStart>(start),
+        pam_start_confdir: (!start_confdir.is_null())
+            .then(|| std::mem::transmute::<*mut c_void, PamStartConfdir>(start_confdir)),
         pam_authenticate: std::mem::transmute::<*mut c_void, PamAuthenticate>(authenticate),
         pam_end: std::mem::transmute::<*mut c_void, PamEnd>(end),
         pam_strerror: std::mem::transmute::<*mut c_void, PamStrError>(strerror),
@@ -215,6 +228,27 @@ pub fn verify(user: &str, password: &str) -> AuthOutcome {
 
 /// Sprawdza hasło w konkretnej usłudze PAM.
 pub fn verify_with_service(user: &str, password: &str, service: &str) -> AuthOutcome {
+    verify_inner(user, password, service, None)
+}
+
+/// Sprawdza hasło w usłudze PAM z jawnym katalogiem konfiguracji
+/// (`pam_start_confdir`, Linux-PAM ≥ 1.4). Używane w testach integracyjnych;
+/// produkcyjnie stos PAM jest brany z `/etc/pam.d`.
+pub fn verify_with_service_confdir(
+    user: &str,
+    password: &str,
+    service: &str,
+    confdir: &std::path::Path,
+) -> AuthOutcome {
+    verify_inner(user, password, service, Some(confdir))
+}
+
+fn verify_inner(
+    user: &str,
+    password: &str,
+    service: &str,
+    confdir: Option<&std::path::Path>,
+) -> AuthOutcome {
     let Some(lib) = lib() else {
         return AuthOutcome::Unavailable;
     };
@@ -228,6 +262,15 @@ pub fn verify_with_service(user: &str, password: &str, service: &str) -> AuthOut
     ) else {
         return AuthOutcome::WrongPassword;
     };
+    let confdir_c = match confdir {
+        Some(path) => match CString::new(path.to_string_lossy().as_bytes()) {
+            Ok(value) => Some(value),
+            Err(_) => {
+                return AuthOutcome::Error("nieprawidłowy katalog konfiguracji PAM".to_owned())
+            }
+        },
+        None => None,
+    };
     let data = ConvData {
         user,
         password,
@@ -238,8 +281,21 @@ pub fn verify_with_service(user: &str, password: &str, service: &str) -> AuthOut
         appdata_ptr: &data as *const ConvData as *mut c_void,
     };
     let mut handle: *mut c_void = ptr::null_mut();
-    let status =
-        unsafe { (lib.pam_start)(service.as_ptr(), data.user.as_ptr(), &conv, &mut handle) };
+    let status = match (&confdir_c, lib.pam_start_confdir) {
+        (Some(confdir), Some(start_confdir)) => unsafe {
+            start_confdir(
+                service.as_ptr(),
+                data.user.as_ptr(),
+                &conv,
+                confdir.as_ptr(),
+                &mut handle,
+            )
+        },
+        (Some(_), None) => return AuthOutcome::Unavailable,
+        (None, _) => unsafe {
+            (lib.pam_start)(service.as_ptr(), data.user.as_ptr(), &conv, &mut handle)
+        },
+    };
     if status != PAM_SUCCESS {
         let outcome = map_status(lib, handle, status, &data.messages);
         if !handle.is_null() {

@@ -390,6 +390,9 @@ struct Daemon {
     last_map_at: Option<Instant>,
     last_pipewire_at: Option<Instant>,
     enforce: Enforcer,
+    /// Decyzje „tylko teraz” (bez zapisu do `security.conf`) — czyszczone,
+    /// gdy aplikacja przestaje być aktywna albo daemon jest wyłączany.
+    ephemeral: BTreeMap<String, BTreeSet<Capability>>,
     /// Ostatnio odczytany stan systemowego włącznika.
     enabled: bool,
 }
@@ -408,6 +411,7 @@ impl Daemon {
             last_map_at: None,
             last_pipewire_at: None,
             enforce: Enforcer::new(),
+            ephemeral: BTreeMap::new(),
             enabled: security::system_enabled(),
         }
     }
@@ -473,6 +477,11 @@ impl Daemon {
                 self.activities.remove(&app);
                 self.prompts.retain(|_, p| p.app != app);
                 self.last_status.retain(|(a, _), _| a != &app);
+                if let Some(caps) = self.ephemeral.remove(&app) {
+                    for cap in caps {
+                        self.policy.clear_cap(&app, cap);
+                    }
+                }
                 continue;
             }
             let caps = self.activities[&app].caps.clone();
@@ -562,6 +571,11 @@ impl Daemon {
         self.prompts.clear();
         self.last_seen.clear();
         self.last_status.clear();
+        for (app, caps) in std::mem::take(&mut self.ephemeral) {
+            for cap in caps {
+                self.policy.clear_cap(&app, cap);
+            }
+        }
         self.last_state.clear();
         self.enforce.shutdown();
         if had_state {
@@ -586,8 +600,29 @@ impl Daemon {
             };
             security::apply_decision(&mut self.policy, &app, cap, decision.allow);
             self.prompts.remove(&decision.prompt);
-            let _ = self.policy.save();
+            if decision.remember {
+                if let Some(caps) = self.ephemeral.get_mut(&app) {
+                    caps.remove(&cap);
+                    if caps.is_empty() {
+                        self.ephemeral.remove(&app);
+                    }
+                }
+                self.save_persistent_policy();
+            } else {
+                self.ephemeral.entry(app).or_default().insert(cap);
+            }
         }
+    }
+
+    /// Zapisuje tylko trwałe decyzje — pomija zgody „tylko teraz”.
+    fn save_persistent_policy(&self) {
+        let mut persistent = self.policy.clone();
+        for (app, caps) in &self.ephemeral {
+            for cap in caps {
+                persistent.clear_cap(app, *cap);
+            }
+        }
+        let _ = persistent.save();
     }
 }
 

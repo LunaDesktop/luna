@@ -1,6 +1,6 @@
 [package]
 name = "luna"
-version = "0.0.17"
+version = "0.5.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 rust-version = "1.80"
@@ -52,17 +52,29 @@ name = "luna-accounts"
 path = "src/bin/luna-accounts.rs"
 
 [[bin]]
+name = "luna-usb-pam"
+path = "src/bin/luna-usb-pam.rs"
+
+[[bin]]
+name = "luna-usb-key"
+path = "src/bin/luna-usb-key.rs"
+
+[[bin]]
+name = "luna-usb-mount"
+path = "src/bin/luna-usb-mount.rs"
+
+[[bin]]
 name = "luna-security"
 path = "src/bin/luna-security.rs"
 
 [dependencies]
-libluna-core = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-core", version = "0.1.0" }
-libluna-services = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-services", version = "0.1.0" }
-libluna-widgets = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-widgets", version = "0.1.0" }
-libluna-render = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-render", version = "0.1.0" }
-libluna-i18n = { git = "https://github.com/LunaDesktop/luna-i18n.git", package = "luna-i18n", version = "0.0.9" }
-luna-region = { git = "https://github.com/LunaDesktop/luna-region.git", package = "luna-region", version = "0.0.9" }
-libluna-platform = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-platform", version = "0.1.0" }
+libluna-core = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-core", version = "0.5.0" }
+libluna-services = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-services", version = "0.5.0" }
+libluna-widgets = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-widgets", version = "0.5.0" }
+libluna-render = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-render", version = "0.5.0" }
+libluna-i18n = { git = "https://github.com/LunaDesktop/luna-i18n.git", package = "luna-i18n", version = "0.5.0" }
+luna-region = { git = "https://github.com/LunaDesktop/luna-region.git", package = "luna-region", version = "0.5.0" }
+libluna-platform = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-platform", version = "0.5.0" }
 
 libc = "0.2"
 serde = { version = "1.0", features = ["derive"] }
@@ -71,6 +83,11 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 zbus = { version = "5.12.0", features = ["blocking-api"] }
+sha2 = "0.10"
+hkdf = "0.12"
+ring = "0.17"
+ed25519-dalek = "2"
+zeroize = "1"
 
 # Profil `dev` (cargo run/test domyślnie): bez optymalizacji kod rysujący potrafi chodzić
 # setki razy wolniej (panel spada do 1–5 FPS), co łatwo pomylić z błędem wydajności.

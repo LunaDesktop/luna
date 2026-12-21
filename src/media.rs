@@ -19,6 +19,10 @@ pub struct MediaInfo {
     pub title: String,
     pub artist: String,
     pub playing: bool,
+    /// Bieżąca pozycja utworu w sekundach.
+    pub position_secs: u64,
+    /// Długość utworu w sekundach (0 = nieznana).
+    pub duration_secs: u64,
 }
 
 /// Wątek śledzący MPRIS i ostatnia migawka.
@@ -142,11 +146,24 @@ fn player_info(conn: &zbus::blocking::Connection, name: &str) -> Option<MediaInf
         })
         .unwrap_or_default();
 
+    let position_secs = props
+        .get("Position")
+        .and_then(|v| i64::try_from(v.clone()).ok())
+        .map(|micros| (micros.max(0) as u64) / 1_000_000)
+        .unwrap_or(0);
+    let duration_secs = metadata
+        .get("mpris:length")
+        .and_then(|v| i64::try_from(v.clone()).ok())
+        .map(|micros| (micros.max(0) as u64) / 1_000_000)
+        .unwrap_or(0);
+
     Some(MediaInfo {
         player: name.to_owned(),
         title,
         artist,
         playing: status == "Playing",
+        position_secs,
+        duration_secs,
     })
 }
 
@@ -161,6 +178,8 @@ mod tests {
             title: "T".to_owned(),
             artist: "A".to_owned(),
             playing: true,
+            position_secs: 12,
+            duration_secs: 180,
         };
         assert_eq!(a.clone(), a);
     }

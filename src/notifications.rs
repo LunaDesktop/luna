@@ -26,12 +26,17 @@ pub const HISTORY_MAX: usize = 50;
 pub const WIDTH: f64 = 340.0;
 /// Wysokość pojedynczego powiadomienia.
 pub const HEIGHT: f64 = 96.0;
+/// Większa karta dla prośby o zgodę `luna-security` (opis + trzy akcje).
+const SECURITY_WIDTH: f64 = 460.0;
+const SECURITY_HEIGHT: f64 = 144.0;
 /// Odstęp pionowy między powiadomieniami.
 const GAP: f64 = 10.0;
 /// Wysokość przycisku akcji.
 const ACTION_H: f64 = 24.0;
+const SECURITY_ACTION_H: f64 = 34.0;
 /// Margines przycisków akcji od krawędzi.
 const ACTION_PAD: f64 = 12.0;
+const SECURITY_ACTION_PAD: f64 = 14.0;
 /// Odstęp między przyciskami akcji.
 const ACTION_GAP: f64 = 8.0;
 
@@ -124,6 +129,8 @@ pub struct Notification {
     pub actions: Vec<(String, String)>,
     /// Wpis `.desktop` nadawcy — kliknięcie otwiera (lub aktywuje) tę aplikację.
     pub desktop_entry: Option<String>,
+    /// Identyfikator prośby `luna-security` (powiadomienie z lokalnymi akcjami).
+    pub security_prompt: Option<String>,
     /// Czy serwer wysłał już `NotificationClosed` dla tego wpisu historii.
     ///
     /// Pozwala uniknąć podwójnego sygnału, gdy powiadomienie wygasło, a potem
@@ -142,6 +149,7 @@ impl Notification {
             id: 0,
             actions: Vec::new(),
             desktop_entry: None,
+            security_prompt: None,
             closed: false,
         }
     }
@@ -167,6 +175,33 @@ impl Notification {
     pub fn with_desktop_entry(mut self, entry: Option<String>) -> Self {
         self.desktop_entry = entry.filter(|value| !value.trim().is_empty());
         self
+    }
+
+    /// Oznacza powiadomienie jako prośbę o zgodę `luna-security`.
+    pub fn with_security_prompt(mut self, prompt_id: impl Into<String>) -> Self {
+        self.security_prompt = Some(prompt_id.into());
+        self
+    }
+
+    fn is_security_prompt(&self) -> bool {
+        self.security_prompt.is_some()
+    }
+
+    /// Rozmiar karty: zgody bezpieczeństwa mają więcej miejsca na opis i akcje.
+    fn card_size(&self) -> (f64, f64) {
+        if self.is_security_prompt() {
+            (SECURITY_WIDTH, SECURITY_HEIGHT)
+        } else {
+            (WIDTH, HEIGHT)
+        }
+    }
+
+    fn action_font_size(&self, theme: &Theme) -> f64 {
+        if self.is_security_prompt() {
+            theme.typography.body.size
+        } else {
+            theme.typography.caption.size
+        }
     }
 }
 
@@ -216,6 +251,35 @@ impl Notifications {
         }
         self.items.retain(|(n, _)| n.id != id);
         self.history.retain(|n| n.id != id);
+    }
+
+    /// Czy prośba bezpieczeństwa ma aktualnie widoczny toast.
+    pub fn security_prompt_visible(&self, prompt_id: &str) -> bool {
+        self.items
+            .iter()
+            .any(|(n, _)| n.security_prompt.as_deref() == Some(prompt_id))
+    }
+
+    /// Podmienia etykiety akcji prośby bezpieczeństwa (toast + historia).
+    pub fn set_security_actions(&mut self, prompt_id: &str, actions: Vec<(String, String)>) {
+        for (n, _) in &mut self.items {
+            if n.security_prompt.as_deref() == Some(prompt_id) {
+                n.actions = actions.clone();
+            }
+        }
+        for n in &mut self.history {
+            if n.security_prompt.as_deref() == Some(prompt_id) {
+                n.actions = actions.clone();
+            }
+        }
+    }
+
+    /// Usuwa powiadomienie prośby bezpieczeństwa z toastów i historii.
+    pub fn remove_security_prompt(&mut self, prompt_id: &str) {
+        self.items
+            .retain(|(n, _)| n.security_prompt.as_deref() != Some(prompt_id));
+        self.history
+            .retain(|n| n.security_prompt.as_deref() != Some(prompt_id));
     }
 
     /// Usuwa powiadomienie o danym ID z toastów i historii.
@@ -364,7 +428,25 @@ impl Notifications {
 
     /// Prostokąt `i`-tego powiadomienia w kolumnie zakotwiczonej w wybranym rogu.
     pub fn rect(&self, area: Rect, i: usize) -> Rect {
-        Self::rect_in(area, i, self.placement)
+        let Some((n, _)) = self.items.get(i) else {
+            return Rect::ZERO;
+        };
+        let (width, height) = n.card_size();
+        let x = if self.placement.is_left() {
+            area.x() + MARGIN
+        } else {
+            area.right() - width - MARGIN
+        };
+        let mut offset = MARGIN;
+        for (other, _) in self.items.iter().take(i) {
+            offset += other.card_size().1 + GAP;
+        }
+        let y = if self.placement.is_bottom() {
+            area.bottom() - offset - height
+        } else {
+            area.y() + offset
+        };
+        Rect::from_xywh(x, y, width, height)
     }
 
     /// Prostokąt `i`-tego powiadomienia dla jawnego położenia (testy/podglądy).
@@ -397,13 +479,21 @@ impl Notifications {
             return Vec::new();
         }
         let rect = self.rect(area, i);
-        let cap = theme.typography.caption.size;
-        let y = rect.bottom() - ACTION_PAD - ACTION_H;
-        let mut right = rect.right() - ACTION_PAD;
+        let big = n.is_security_prompt();
+        let action_h = if big { SECURITY_ACTION_H } else { ACTION_H };
+        let action_pad = if big { SECURITY_ACTION_PAD } else { ACTION_PAD };
+        let label_size = n.action_font_size(theme);
+        let pad_x = if big {
+            theme.spacing.md
+        } else {
+            theme.spacing.sm
+        };
+        let y = rect.bottom() - action_pad - action_h;
+        let mut right = rect.right() - action_pad;
         let mut out = vec![Rect::ZERO; n.actions.len()];
         for (k, (_, label)) in n.actions.iter().enumerate().rev() {
-            let w = text.measure(label, cap, weight::MEDIUM).width + 2.0 * theme.spacing.sm;
-            let r = Rect::from_xywh(right - w, y, w, ACTION_H);
+            let w = text.measure(label, label_size, weight::MEDIUM).width + 2.0 * pad_x;
+            let r = Rect::from_xywh(right - w, y, w, action_h);
             out[k] = r;
             right = r.x() - ACTION_GAP;
         }
@@ -432,7 +522,31 @@ impl Notifications {
 
     /// Prostokąt obejmujący cały stos powiadomień (do regionu wejścia powierzchni).
     pub fn stack_rect(&self, area: Rect) -> Rect {
-        Self::stack_rect_for(area, self.items.len(), self.placement)
+        if self.items.is_empty() {
+            return Self::stack_rect_for(area, 0, self.placement);
+        }
+        let width = self
+            .items
+            .iter()
+            .map(|(n, _)| n.card_size().0)
+            .fold(WIDTH, f64::max);
+        let h = MARGIN
+            + self
+                .items
+                .iter()
+                .map(|(n, _)| n.card_size().1 + GAP)
+                .sum::<f64>();
+        let x = if self.placement.is_left() {
+            area.x()
+        } else {
+            area.right() - width - MARGIN
+        };
+        let y = if self.placement.is_bottom() {
+            area.bottom() - h
+        } else {
+            area.y()
+        };
+        Rect::from_xywh(x, y, width + MARGIN, h)
     }
 
     /// Wariant dla jawnego położenia (testy/podglądy).
@@ -465,17 +579,47 @@ impl Notifications {
 
             Surface::card().paint_with_alpha(ctx, rect, a);
 
-            let pad = t.spacing.md;
-            let icon = Rect::from_xywh(rect.x() + pad, rect.y() + pad, 32.0, 32.0);
+            let big = n.is_security_prompt();
+            let pad = if big { 16.0 } else { t.spacing.md };
+            let icon_side = if big { 40.0 } else { 32.0 };
+            let icon = Rect::from_xywh(rect.x() + pad, rect.y() + pad, icon_side, icon_side);
             ctx.scene.fill_rounded_rect(
                 icon,
                 t.radius.small,
                 t.colors.accent.scale_alpha(0.18 * a),
             );
-            let inner = Rect::from_xywh(icon.x() + 7.0, icon.y() + 7.0, 18.0, 18.0);
+            let icon_inset = if big { 9.0 } else { 7.0 };
+            let inner_side = icon_side - 2.0 * icon_inset;
+            let inner = Rect::from_xywh(
+                icon.x() + icon_inset,
+                icon.y() + icon_inset,
+                inner_side,
+                inner_side,
+            );
             paint_icon(ctx, n.icon, inner, t.colors.accent.scale_alpha(a));
 
             let tx = icon.right() + pad;
+            let title_size = if big {
+                t.typography.heading.size
+            } else {
+                t.typography.body.size
+            };
+            let title_weight = if big { weight::BOLD } else { weight::MEDIUM };
+            let title_y = if big {
+                rect.y() + 32.0
+            } else {
+                rect.y() + 26.0
+            };
+            let body_size = if big {
+                t.typography.body.size
+            } else {
+                t.typography.caption.size
+            };
+            let body_y = if big {
+                rect.y() + 62.0
+            } else {
+                rect.y() + 48.0
+            };
             // Tytuł nie może wchodzić pod nazwę aplikacji po prawej — przycinamy go
             // do pozostałej szerokości (długie tytuły z D-Bus bywają bardzo szerokie).
             let app_w = ctx
@@ -483,40 +627,28 @@ impl Notifications {
                 .measure(&n.app, t.typography.caption.size, weight::NORMAL)
                 .width;
             let title_max = (rect.right() - pad - tx - app_w - 8.0).max(0.0);
-            let title = ellipsize(
-                &n.title,
-                title_max,
-                t.typography.body.size,
-                weight::MEDIUM,
-                ctx.text,
-            );
+            let title = ellipsize(&n.title, title_max, title_size, title_weight, ctx.text);
             ctx.label_left(
                 tx,
-                rect.y() + 26.0,
+                title_y,
                 &title,
-                t.typography.body.size,
-                weight::MEDIUM,
+                title_size,
+                title_weight,
                 t.colors.text.scale_alpha(a),
             );
             let body_max = (rect.right() - pad - tx).max(0.0);
-            let body = ellipsize(
-                &n.body,
-                body_max,
-                t.typography.caption.size,
-                weight::NORMAL,
-                ctx.text,
-            );
+            let body = ellipsize(&n.body, body_max, body_size, weight::NORMAL, ctx.text);
             ctx.label_left(
                 tx,
-                rect.y() + 48.0,
+                body_y,
                 &body,
-                t.typography.caption.size,
+                body_size,
                 weight::NORMAL,
                 t.colors.dim_text.scale_alpha(a),
             );
             ctx.label_right(
                 rect.right() - pad,
-                rect.y() + 26.0,
+                title_y,
                 &n.app,
                 t.typography.caption.size,
                 weight::NORMAL,
@@ -525,6 +657,7 @@ impl Notifications {
 
             // Przyciski akcji (np. „Otwórz”, „Odpisz”).
             if !n.actions.is_empty() {
+                let action_size = n.action_font_size(t);
                 let mut acts = self.action_rects(area, i, t, ctx.text);
                 for ((_, label), r) in n.actions.iter().zip(acts.iter_mut()) {
                     *r = Rect::from_xywh(r.x() + slide, r.y(), r.width(), r.height());
@@ -537,7 +670,7 @@ impl Notifications {
                         r.center().x,
                         r.center().y,
                         label,
-                        t.typography.caption.size,
+                        action_size,
                         weight::MEDIUM,
                         t.colors.accent_fg.scale_alpha(a),
                     );

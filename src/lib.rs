@@ -38,6 +38,7 @@ pub mod system;
 pub mod theme_schedule;
 pub mod toplevels;
 pub mod tray;
+pub mod usb_key;
 pub mod volume;
 pub mod vpn;
 pub mod workspaces;

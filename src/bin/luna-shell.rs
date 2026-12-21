@@ -13,6 +13,7 @@
 /// - Klik w przełącznik **Wi-Fi** otwiera listę sieci (jedyne miejsce wyboru sieci).
 /// - Kliknięcie **poza** aktywnym panelem/launcherem lub naciśnięcie **Esc** zamyka go płynnie.
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::error::Error;
 use std::process::Command;
 use std::rc::Rc;
@@ -35,8 +36,7 @@ use luna::notifications::{load_placement, Notification, Notifications};
 use luna::osd::Osd;
 use luna::panel::{
     self, ActivePopup, App, CalendarAction, IndicatorKind, Launcher, LauncherCategory,
-    LauncherSidebarHit, PanelState, Toggle, ToggleAction, WifiAction, LAUNCHER_H, LAUNCHER_W,
-    THICKNESS,
+    LauncherSidebarHit, PanelState, Toggle, ToggleAction, WifiAction, THICKNESS,
 };
 use luna::theme_schedule::ThemeSchedule;
 use luna_region::date_format::DateFormat;
@@ -154,7 +154,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut security_snapshot = luna::security::load_snapshot();
     let mut security_stamp = luna::security::state_stamp();
     let mut security_check = Instant::now();
-    let mut security_hover: Option<panel::SecurityChoice> = None;
+    // Prośby o zgodę pokazujemy jako powiadomienia z akcjami; mapa pamięta
+    // stan przełącznika „zapamiętaj dla tej aplikacji” dla każdej prośby.
+    let mut security_remember: HashMap<String, bool> = HashMap::new();
     // Okno szczegółów otwierane kliknięciem w chip wskaźników na pasku.
     let mut security_details = false;
     // Menu kontekstowe aplikacji w launcherze (PPM) — otwierane nad aktywnym launcherm.
@@ -320,6 +322,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let launcher_dismiss_listener = launcher_dismiss.clone();
     let mut launcher_listener_started = false;
     let mut launcher_was_open = false;
+    let mut popup_was_open = false;
     // Zrzuty zapisane przez Selene czekają tutaj na toast (gniazdo → wątek UI).
     //
     // Screenshots saved by Selene wait here for a toast (socket → UI thread).
@@ -417,16 +420,28 @@ fn main() -> Result<(), Box<dyn Error>> {
             frame.request_frame();
         }
         if launcher_dismiss.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            if animating_popup == ActivePopup::Launcher {
+            // Selene zgłasza kliknięcie poza powierzchnią powłoki — zamykamy
+            // każdy otwarty popup (launcher, Quick Panel, Wi-Fi, kalendarz…).
+            if animating_popup != ActivePopup::None && target_progress > 0.0 {
                 target_progress = 0.0;
                 frame.request_frame();
             }
         }
-        // Tell Selene when the launcher opens/closes so it can hand keyboard
-        // focus to the shell while it is visible and give it back afterwards.
+        // Tell Selene when a panel popup / the launcher opens or closes so it
+        // can dismiss it on an outside click and hand keyboard focus to the
+        // shell while the launcher is visible.
         //
-        // Informujemy Selene o otwarciu/zamknięciu launchera, żeby oddał focus
-        // klawiatury powłoce na czas jego widoczności i przywrócił go potem.
+        // Informujemy Selene o otwarciu/zamknięciu popupu lub launchera, żeby
+        // mógł go zamknąć kliknięciem poza powłoką i przekazać focus klawiatury.
+        let popup_open = animating_popup != ActivePopup::None && target_progress > 0.0;
+        if popup_open != popup_was_open {
+            control_send(if popup_open {
+                "panel-popup-opened"
+            } else {
+                "panel-popup-closed"
+            });
+            popup_was_open = popup_open;
+        }
         let launcher_open = animating_popup == ActivePopup::Launcher && target_progress > 0.0;
         if launcher_open != launcher_was_open {
             control_send(if launcher_open {
@@ -486,16 +501,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             if stamp != security_stamp {
                 security_stamp = stamp;
                 security_snapshot = luna::security::load_snapshot();
-                if security_snapshot.prompts.is_empty() {
-                    security_hover = None;
-                }
             }
         }
-        let security_modal = !security_snapshot.prompts.is_empty();
-        // Modal zgody ma pierwszeństwo — szczegóły chowamy, gdy pojawia się prośba.
-        if security_modal {
-            security_details = false;
-        }
+        // Prośby z `luna-security` są powiadomieniami toast z akcjami. Synchronicznie
+        // dodajemy nowe, a po zniknięciu prośby (decyzja/CLI/koniec aktywności) sprzątamy toast.
+        sync_security_notifications(
+            &security_snapshot,
+            &mut notes,
+            &mut security_remember,
+            &i18n.borrow(),
+        );
         let security_row_count = security_snapshot
             .activities
             .iter()
@@ -519,9 +534,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         // ruch myszy. Włączamy to tylko, gdy coś jest otwarte — w spoczynku ruch
         // kursora nie wywołuje wtedy żadnych commitów bufora (patrz `libluna-platform`).
         frame.set_motion_redraw(
-            (animating_popup != ActivePopup::None && target_progress > 0.0)
-                || security_modal
-                || security_details,
+            (animating_popup != ActivePopup::None && target_progress > 0.0) || security_details,
         );
 
         if !bus_started {
@@ -1111,17 +1124,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         launcher.caret_visible =
             ((Instant::now().duration_since(caret_epoch).as_millis() / 530) % 2) == 0;
 
-        let lw = LAUNCHER_W.min((content.width() - 80.0).max(320.0));
-        // On short screens the card must still fit under the bar.
-        //
-        // Na niskich ekranach karta musi zmieścić się pod paskiem.
-        let lh = LAUNCHER_H.min((content.height() - 32.0).max(360.0));
-        let larea = Rect::from_xywh(
-            content.x() + (content.width() - lw) / 2.0,
-            content.y() + 24.0,
-            lw,
-            lh,
-        );
+        // Launcher trzyma się krawędzi, przy której stoi panel (góra/dół/lewo/prawo)
+        // i jest wyśrodkowany wzdłuż niej.
+        let larea = panel::launcher_rect_for(content, panel_position);
 
         // Prostokąty przycisków paska
         let burger = panel::burger_rect_at(bar, panel_position, &frame.theme);
@@ -1139,16 +1144,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                 Event::PointerLeave => {
                     launcher.hover = None;
                     app_menu_hover = None;
-                    security_hover = None;
                     clock_widget_hover = false;
                 }
-                // ESC zamyka najpierw modal bezpieczeństwa (odmowa), potem menu/launcher.
+                // ESC zamyka okno szczegółów / menu / launcher. Prośby o zgodę
+                // są powiadomieniami — wybiera się je akcjami na toaście.
                 Event::Key(ke) if ke.state == ButtonState::Pressed && ke.keysym == 0xff1b => {
-                    if let Some(prompt) = security_snapshot.prompts.first() {
-                        // Zamknięcie modalna = bezpieczna odmowa; decyzja zostaje zapisana.
-                        let _ = luna::security::decide(&prompt.id, false);
-                        security_hover = None;
-                    } else if security_details {
+                    if security_details {
                         security_details = false;
                     } else if app_menu.is_some() {
                         app_menu = None;
@@ -1164,10 +1165,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                     }
                 }
 
-                // Gdy wisi modal zgody, klawiatura nie może sterować launcherem pod spodem.
-                Event::Key(ke)
-                    if ke.state == ButtonState::Pressed && (security_modal || security_details) =>
-                {
+                // Gdy otwarte są szczegóły bezpieczeństwa, klawiatura nie steruje
+                // launcherem pod spodem.
+                Event::Key(ke) if ke.state == ButtonState::Pressed && security_details => {
                     let _ = ke;
                 }
 
@@ -1299,8 +1299,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 // `se.notches_y()` przelicza piksele z platformy na „ząbki” kółka.
                 // Lista/siatka przewija się płynnie w pikselach; karuzela skacze o kartę.
                 Event::Scroll(se) => {
-                    // Modal zgody albo okno szczegółów blokuje przewijanie treści pod spodem.
-                    if security_modal || security_details {
+                    // Okno szczegółów bezpieczeństwa blokuje przewijanie treści pod spodem.
+                    if security_details {
                         let _ = se;
                         continue;
                     }
@@ -1494,12 +1494,6 @@ fn main() -> Result<(), Box<dyn Error>> {
                     }
                 }
 
-                // Modal zgody: podświetlenie przycisków.
-                Event::PointerMotion { position, .. } if !security_snapshot.prompts.is_empty() => {
-                    let layout = panel::security_dialog_layout(size, &frame.theme);
-                    security_hover = panel::security_dialog_hit(layout, *position);
-                }
-
                 // Ruch kursora nad menu aplikacji — podświetlamy pozycję.
                 Event::PointerMotion { position, .. } if app_menu.is_some() => {
                     if let Some(menu) = &app_menu {
@@ -1565,34 +1559,6 @@ fn main() -> Result<(), Box<dyn Error>> {
                         Some(panel::NotificationHit::Row(row)) => Some(row),
                         _ => None,
                     };
-                }
-
-                // Modal zgody bezpieczeństwa ma pierwszeństwo przed resztą wejścia.
-                Event::PointerButton(pe)
-                    if pe.state == ButtonState::Pressed
-                        && pe.button == PointerButton::Left
-                        && !security_snapshot.prompts.is_empty() =>
-                {
-                    let layout = panel::security_dialog_layout(size, &frame.theme);
-                    if let (Some(choice), Some(prompt)) = (
-                        panel::security_dialog_hit(layout, pe.position),
-                        security_snapshot.prompts.first(),
-                    ) {
-                        let _ = luna::security::decide(
-                            &prompt.id,
-                            choice == panel::SecurityChoice::Allow,
-                        );
-                        security_hover = None;
-                    }
-                }
-
-                // PPM/inne przyciski nie przebijają modalna zgody.
-                Event::PointerButton(pe)
-                    if pe.state == ButtonState::Pressed
-                        && pe.button != PointerButton::Left
-                        && !security_snapshot.prompts.is_empty() =>
-                {
-                    let _ = pe;
                 }
 
                 // PPM na aplikacji w launcherze — menu kontekstowe (ulubione, administrator,
@@ -2140,6 +2106,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                                             if night_available {
                                                 night_light = if night_light > 0 { 0 } else { 60 };
                                                 luna::system::set_night_light_percent(night_light);
+                                                // Trzymamy też wspólny zapis dla Ustawień.
+                                                let mut displays =
+                                                    libluna_core::DisplaySettings::load();
+                                                displays.night_light = night_light;
+                                                let _ = displays.save();
                                                 control_send(&format!("night-light {night_light}"));
                                             }
                                         }
@@ -2158,6 +2129,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                                                     u8::from(power_saver)
                                                 ));
                                             }
+                                        }
+                                        panel::QuickHit::Output => {
+                                            luna::power::perform(
+                                                luna::power::PowerAction::Settings,
+                                            );
+                                            target_progress = 0.0;
                                         }
                                         panel::QuickHit::Mute => {
                                             local_mute(&mut volume_muted, &mut volume_sync_until);
@@ -2762,10 +2739,46 @@ fn main() -> Result<(), Box<dyn Error>> {
                             );
                             if let Some((item, ak)) = notes.action_at(area, pos, &frame.theme, text)
                             {
+                                let action_key = notes
+                                    .get(item)
+                                    .and_then(|n| n.actions.get(ak).map(|(key, _)| key.clone()));
+                                let prompt_id =
+                                    notes.get(item).and_then(|n| n.security_prompt.clone());
                                 let mut open = None;
-                                if let Some(n) = notes.get(item) {
-                                    if let Some((key, _)) = n.actions.get(ak) {
-                                        let key = key.clone();
+                                let mut keep = false;
+                                let mut removed = false;
+                                if let Some(prompt_id) = prompt_id {
+                                    match action_key.as_deref() {
+                                        Some("security-remember") => {
+                                            let remember = !security_remember
+                                                .get(&prompt_id)
+                                                .copied()
+                                                .unwrap_or(false);
+                                            security_remember.insert(prompt_id.clone(), remember);
+                                            let actions =
+                                                security_prompt_actions(remember, &i18n.borrow());
+                                            notes.set_security_actions(&prompt_id, actions);
+                                            keep = true;
+                                        }
+                                        Some("security-allow") | Some("security-deny") => {
+                                            let allow =
+                                                action_key.as_deref() == Some("security-allow");
+                                            let remember = security_remember
+                                                .remove(&prompt_id)
+                                                .unwrap_or(false);
+                                            let _ = luna::security::decide_with_remember(
+                                                &prompt_id, allow, remember,
+                                            );
+                                            security_snapshot
+                                                .prompts
+                                                .retain(|prompt| prompt.id != prompt_id);
+                                            notes.remove_security_prompt(&prompt_id);
+                                            removed = true;
+                                        }
+                                        _ => {}
+                                    }
+                                } else if let Some(n) = notes.get(item) {
+                                    if let Some(key) = action_key {
                                         let id = n.id;
                                         if key == "default" {
                                             open = Some((n.desktop_entry.clone(), n.app.clone()));
@@ -2779,43 +2792,56 @@ fn main() -> Result<(), Box<dyn Error>> {
                                         with_notifications(&bus_slot, |b| b.signal_closed(id, 2));
                                     }
                                 }
-                                if let Some((entry, name)) = open {
-                                    open_notification_source(
-                                        entry.as_deref(),
-                                        &name,
-                                        toplevels.as_ref(),
-                                        &apps,
-                                    );
-                                }
-                                notes.dismiss(item);
-                            } else if let Some(i) = notes.hit(area, pos) {
-                                let mut open = None;
-                                if let Some(n) = notes.get(i) {
-                                    let id = n.id;
-                                    if n.desktop_entry.is_some() {
-                                        // Luna ma wpis `.desktop` — otwieramy/aktywujemy
-                                        // aplikację lokalnie (aplikacje Luny nieobsługują
-                                        // `ActionInvoked`, więc sam sygnał by nie zadziałał).
-                                        open = Some((n.desktop_entry.clone(), n.app.clone()));
-                                        with_notifications(&bus_slot, |b| b.signal_closed(id, 2));
-                                    } else if n.actions.iter().any(|(k, _)| k == "default") {
-                                        with_notifications(&bus_slot, |b| {
-                                            b.signal_action(id, "default");
-                                            b.signal_closed(id, 2);
-                                        });
-                                    } else {
-                                        with_notifications(&bus_slot, |b| b.signal_closed(id, 2));
+                                if !keep && !removed {
+                                    if let Some((entry, name)) = open {
+                                        open_notification_source(
+                                            entry.as_deref(),
+                                            &name,
+                                            toplevels.as_ref(),
+                                            &apps,
+                                        );
+                                    }
+                                    if notes.get(item).is_some_and(|n| n.security_prompt.is_none())
+                                    {
+                                        notes.dismiss(item);
                                     }
                                 }
-                                if let Some((entry, name)) = open {
-                                    open_notification_source(
-                                        entry.as_deref(),
-                                        &name,
-                                        toplevels.as_ref(),
-                                        &apps,
-                                    );
+                            } else if let Some(i) = notes.hit(area, pos) {
+                                // Prośby bezpieczeństwa wymagają wyboru akcji — klik w tło
+                                // nie zamyka toasta i nie podejmuje przypadkowej decyzji.
+                                if !notes.get(i).is_some_and(|n| n.security_prompt.is_some()) {
+                                    let mut open = None;
+                                    if let Some(n) = notes.get(i) {
+                                        let id = n.id;
+                                        if n.desktop_entry.is_some() {
+                                            // Luna ma wpis `.desktop` — otwieramy/aktywujemy
+                                            // aplikację lokalnie (aplikacje Luny nieobsługują
+                                            // `ActionInvoked`, więc sam sygnał by nie zadziałał).
+                                            open = Some((n.desktop_entry.clone(), n.app.clone()));
+                                            with_notifications(&bus_slot, |b| {
+                                                b.signal_closed(id, 2)
+                                            });
+                                        } else if n.actions.iter().any(|(k, _)| k == "default") {
+                                            with_notifications(&bus_slot, |b| {
+                                                b.signal_action(id, "default");
+                                                b.signal_closed(id, 2);
+                                            });
+                                        } else {
+                                            with_notifications(&bus_slot, |b| {
+                                                b.signal_closed(id, 2)
+                                            });
+                                        }
+                                    }
+                                    if let Some((entry, name)) = open {
+                                        open_notification_source(
+                                            entry.as_deref(),
+                                            &name,
+                                            toplevels.as_ref(),
+                                            &apps,
+                                        );
+                                    }
+                                    notes.dismiss(i);
                                 }
-                                notes.dismiss(i);
                             }
                         }
                     }
@@ -2886,11 +2912,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         // Popups grab the whole surface so an outside click closes them. The
         // launcher is different: it is a search overlay, so the pointer must be
         // able to leave the card and grab a window underneath.
-        let popup_open = (animating_popup != ActivePopup::None && target_progress > 0.0)
-            || security_modal
-            || security_details;
+        let popup_open =
+            (animating_popup != ActivePopup::None && target_progress > 0.0) || security_details;
         let launcher_input = animating_popup == ActivePopup::Launcher && target_progress > 0.0;
-        let security_grab = security_modal || security_details;
+        let security_grab = security_details;
         let clock_widget_rect_now = if popup_open {
             None
         } else {
@@ -3280,6 +3305,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                 clock_widget_hover,
             ),
             preview_sig,
+            // Styl tray’a, wygląd paska i zawartość tray’a (ikony/etykiety/stany)
+            // muszą wchodzić do sygnatury — inaczej zmiana z Ustawień nie wymusza
+            // przerysowania paska.
+            (
+                usize::from(state.tray_labels),
+                usize::from(panel_look == PanelLook::Floating),
+                usize::from(panel_position.is_horizontal()),
+                tray_signature(&state.tray),
+            ),
         );
         let menu_sig = (
             task_menu
@@ -3292,7 +3326,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             app_menu_hover.map(|i| i + 1).unwrap_or(0),
             apps_stamp,
             security_stamp,
-            security_hover.map(|c| c as usize + 1).unwrap_or(0),
             usize::from(security_details),
             usize::from(security_chip_hover),
             usize::from(security_details_hover),
@@ -3314,6 +3347,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         // ani nie wysyłamy bufora. Bez tego ruch myszy nad otwartym launcherem zajmował
         // procesor na okrągło (odczuwalne jako „zamrożenie” i 5 FPS).
         if motion_only && !animating && !changed {
+            // Nie gubimy terminu odświeżania (zegar, odczyt `panel.conf`): `return`
+            // kasował zaplanowaną klatkę, więc przy ruchu kursora nad paskiem
+            // zmiany ustawień czekały na inne zdarzenie.
+            frame.request_frame_after(std::time::Duration::from_millis(500));
             last_sig = sig;
             last_menu_sig = menu_sig;
             return;
@@ -3618,6 +3655,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                         title: &m.title,
                         artist: &m.artist,
                         playing: m.playing,
+                        position_secs: m.position_secs,
+                        duration_secs: m.duration_secs,
                     });
                     let data = panel::QuickData {
                         user: &state.user,
@@ -3760,45 +3799,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             ),
         );
 
-        // Modal zgody — rysowany jako ostatni, nad launcherem i powiadomieniami.
-        if let Some(prompt) = security_snapshot.prompts.first() {
-            let layout = panel::security_dialog_layout(size, &frame.theme);
-            let capability = i18n.borrow().tr(prompt.capability.label()).to_owned();
-            let message = {
-                let i18n = i18n.borrow();
-                match prompt.capability {
-                    luna::security::Capability::Microphone => {
-                        i18n.tr_args("{app} is using the microphone", &[("app", &prompt.name)])
-                    }
-                    luna::security::Capability::Camera => {
-                        i18n.tr_args("{app} is using the camera", &[("app", &prompt.name)])
-                    }
-                    luna::security::Capability::Network => i18n.tr_args(
-                        "{app} wants to send data outside this computer",
-                        &[("app", &prompt.name)],
-                    ),
-                }
-            };
-            let icon = match prompt.capability {
-                luna::security::Capability::Microphone => IconName::Microphone,
-                luna::security::Capability::Camera => IconName::Camera,
-                luna::security::Capability::Network => IconName::Globe,
-            };
-            panel::paint_security_dialog(
-                &mut ctx,
-                layout,
-                icon,
-                &prompt.name,
-                &capability,
-                &message,
-                prompt.remote.as_deref(),
-                security_hover,
-                &i18n.borrow(),
-            );
-        }
-
-        // Szczegóły bezpieczeństwa — tylko informacyjnie; modal zgody ma pierwszeństwo.
-        if security_details && !security_modal {
+        // Szczegóły bezpieczeństwa — tylko informacyjnie.
+        if security_details {
             let rows = security_detail_rows(&security_snapshot, &frame.theme, &i18n.borrow());
             let layout = panel::security_details_layout(size, &frame.theme, rows.len());
             let views: Vec<panel::SecurityDetailRow<'_>> = rows
@@ -3844,7 +3846,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         let over_bar = hover.position().is_some_and(|p| bar.contains(p));
         frame.set_motion_redraw(
             (animating_popup != ActivePopup::None && target_progress > 0.0)
-                || security_modal
                 || security_details
                 || over_bar
                 || last_preview_key.is_some(),
@@ -3902,8 +3903,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             .is_some_and(|activity| activity.has_activity(clock_now));
         let keep_alive = if widget_live {
             std::time::Duration::from_millis(250)
-        } else if security_modal || security_details {
-            // Modal zgody / szczegóły: podświetlenie przycisków i szybka reakcja.
+        } else if security_details {
+            // Okno szczegółów: podświetlenie przycisku i szybka reakcja.
             std::time::Duration::from_millis(250)
         } else if activity_exists {
             // Aplikacja może właśnie zamknąć się z aktywnym licznikiem.
@@ -4189,6 +4190,37 @@ fn one_line(s: &str) -> String {
     s.replace(['\n', '\r'], " ")
 }
 
+/// Odcisk stanu system traya do sygnatury klatki panelu.
+///
+/// Obejmuje kolejność i liczbę pozycji, etykietę (nazwa przy `tray = labels`),
+/// status oraz ikonę — każda z tych zmian ma przerysować pasek.
+fn tray_signature(items: &[luna::tray::TrayItem]) -> Vec<(String, String, u8, u8, String)> {
+    items
+        .iter()
+        .map(|item| {
+            let status = match item.status {
+                luna::tray::TrayStatus::Passive => 0,
+                luna::tray::TrayStatus::Active => 1,
+                luna::tray::TrayStatus::NeedsAttention => 2,
+            };
+            let (kind, icon) = match &item.icon {
+                luna::tray::TrayIcon::Named(name) => (0, name.clone()),
+                luna::tray::TrayIcon::Pixmap(image) => (
+                    1,
+                    format!(
+                        "{:p}:{}x{}",
+                        std::sync::Arc::as_ptr(image),
+                        image.width,
+                        image.height
+                    ),
+                ),
+                luna::tray::TrayIcon::None => (2, String::new()),
+            };
+            (item.id.clone(), item.label().to_owned(), status, kind, icon)
+        })
+        .collect()
+}
+
 /// Sprowadza znaki sterujące do spacji dla poleceń rozdzielanych tabulatorami.
 ///
 /// Collapses control characters for tab-separated shell commands.
@@ -4291,6 +4323,10 @@ enum ShellCommand {
     ///
     /// Selene zgłasza, że focus odszedł od otwartego launchera.
     LauncherDismiss,
+    /// Selene reports a click outside the shell while any panel popup is open.
+    ///
+    /// Selene zgłasza kliknięcie poza powłoką przy otwartym popupie panelu.
+    PanelDismiss,
     ScreenshotMenu,
     Screenshot(String),
     /// A finished window preview for request `nonce`.
@@ -4313,6 +4349,8 @@ fn parse_shell_command(line: &str) -> ShellCommand {
         ShellCommand::LauncherToggle
     } else if line == "launcher-dismiss" {
         ShellCommand::LauncherDismiss
+    } else if line == "panel-dismiss" {
+        ShellCommand::PanelDismiss
     } else if let Some(text) = line.strip_prefix("launcher-search\t") {
         if text.is_empty() {
             ShellCommand::Unknown
@@ -4369,9 +4407,16 @@ fn spawn_launcher_listener(
     use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
 
-    let primary = std::env::var("LUNA_OUTPUT")
-        .map(|value| value.trim().is_empty() || value.trim() == "0")
-        .unwrap_or(true);
+    // Sesja ustawia `LUNA_PRIMARY=1` na instancji panelu głównego monitora
+    // (indeks `LUNA_OUTPUT` może być wtedy różny od 0).
+    let primary = std::env::var("LUNA_PRIMARY")
+        .ok()
+        .map(|value| matches!(value.trim(), "1" | "true" | "yes"))
+        .unwrap_or_else(|| {
+            std::env::var("LUNA_OUTPUT")
+                .map(|value| value.trim().is_empty() || value.trim() == "0")
+                .unwrap_or(true)
+        });
     if !primary {
         return;
     }
@@ -4417,7 +4462,7 @@ fn spawn_launcher_listener(
                     flag.store(true, std::sync::atomic::Ordering::Relaxed);
                     wake.wake();
                 }
-                ShellCommand::LauncherDismiss => {
+                ShellCommand::LauncherDismiss | ShellCommand::PanelDismiss => {
                     dismiss.store(true, std::sync::atomic::Ordering::Relaxed);
                     wake.wake();
                 }
@@ -4489,6 +4534,85 @@ fn tray_menu_for(
     item: &luna::tray::TrayItem,
 ) -> Option<Vec<luna::tray::TrayMenuRow>> {
     slot.lock().ok()?.as_ref()?.menu(item)
+}
+
+/// Akcje powiadomienia zgody: Zezwól, Odmów i przełącznik zapamiętania wyboru.
+fn security_prompt_actions(remember: bool, i18n: &LunaI18n) -> Vec<(String, String)> {
+    let remember_label = if remember {
+        i18n.tr("Remembered for this app")
+    } else {
+        i18n.tr("Remember for this app")
+    };
+    vec![
+        ("security-allow".to_owned(), i18n.tr("Allow").to_owned()),
+        ("security-deny".to_owned(), i18n.tr("Deny").to_owned()),
+        ("security-remember".to_owned(), remember_label.to_owned()),
+    ]
+}
+
+/// Powiadomienie-toast dla prośby o zgodę z `luna-security`.
+fn security_notification(
+    prompt: &luna::security::Prompt,
+    remember: bool,
+    i18n: &LunaI18n,
+) -> Notification {
+    let capability = i18n.tr(prompt.capability.label()).to_owned();
+    let mut body = i18n.tr_args("Wants to use: {capability}", &[("capability", &capability)]);
+    if let Some(remote) = &prompt.remote {
+        body.push_str(&format!(" · {}: {remote}", i18n.tr("Remote server")));
+    }
+    let icon = match prompt.capability {
+        luna::security::Capability::Microphone => IconName::Microphone,
+        luna::security::Capability::Camera => IconName::Camera,
+        luna::security::Capability::Network => IconName::Globe,
+    };
+    let mut notification = Notification::new(
+        i18n.tr("Luna Security").to_owned(),
+        prompt.name.clone(),
+        body,
+    )
+    .with_icon(icon)
+    .with_actions(security_prompt_actions(remember, i18n))
+    .with_security_prompt(prompt.id.clone());
+    // Prośba o zgodę nie może sama wygasnąć — czeka na decyzję użytkownika.
+    notification.timeout = 0.0;
+    notification
+}
+
+/// Utrzymuje powiadomienia zgód w zgodzie z bieżącą migawką `luna-security`.
+///
+/// Nowa prośba dostaje sticky toast z akcjami; gdy zniknie z migawki (decyzja,
+/// CLI albo koniec aktywności aplikacji), jej toast i wpis historii są usuwane.
+fn sync_security_notifications(
+    snapshot: &luna::security::Snapshot,
+    notes: &mut Notifications,
+    remember: &mut HashMap<String, bool>,
+    i18n: &LunaI18n,
+) {
+    let active: std::collections::HashSet<&str> = snapshot
+        .prompts
+        .iter()
+        .map(|prompt| prompt.id.as_str())
+        .collect();
+    let stale: Vec<String> = remember
+        .keys()
+        .filter(|id| !active.contains(id.as_str()))
+        .cloned()
+        .collect();
+    for id in stale {
+        remember.remove(&id);
+        notes.remove_security_prompt(&id);
+    }
+    for prompt in &snapshot.prompts {
+        if !notes.security_prompt_visible(&prompt.id) {
+            let state = remember.get(&prompt.id).copied().unwrap_or(false);
+            remember.insert(prompt.id.clone(), state);
+            notes.remove_security_prompt(&prompt.id);
+            notes.push(security_notification(prompt, state, i18n));
+        } else {
+            remember.entry(prompt.id.clone()).or_insert(false);
+        }
+    }
 }
 
 /// Zamienia powiadomienie z magistrali D-Bus na toast Luny.
@@ -5485,6 +5609,10 @@ mod tests {
             parse_shell_command("launcher-dismiss\n"),
             ShellCommand::LauncherDismiss
         );
+        assert_eq!(
+            parse_shell_command("panel-dismiss\n"),
+            ShellCommand::PanelDismiss
+        );
         // Screenshot paths may contain spaces; the rest of the line is kept whole.
         assert_eq!(
             parse_shell_command("screenshot\t/home/u/Pictures/a b.png\n"),
@@ -5640,5 +5768,92 @@ mod tests {
             parse_desktop_exec("app; rm -rf /").unwrap().1,
             vec!["rm".to_owned(), "-rf".to_owned(), "/".to_owned()]
         );
+    }
+
+    #[test]
+    fn tray_signature_tracks_labels_status_and_icons() {
+        fn item(title: &str, status: luna::tray::TrayStatus) -> luna::tray::TrayItem {
+            luna::tray::TrayItem {
+                service: ":1.42".into(),
+                path: "/StatusNotifierItem".into(),
+                id: "app".into(),
+                title: title.into(),
+                status,
+                icon: luna::tray::TrayIcon::Named("icon".into()),
+                menu: None,
+            }
+        }
+        let base = item("App", luna::tray::TrayStatus::Active);
+        let sig = tray_signature(std::slice::from_ref(&base));
+        assert_eq!(sig, tray_signature(std::slice::from_ref(&base)));
+
+        let renamed = item("Inna nazwa", luna::tray::TrayStatus::Active);
+        assert_ne!(sig, tray_signature(std::slice::from_ref(&renamed)));
+
+        let attention = item("App", luna::tray::TrayStatus::NeedsAttention);
+        assert_ne!(sig, tray_signature(std::slice::from_ref(&attention)));
+
+        let mut reiconed = base.clone();
+        reiconed.icon = luna::tray::TrayIcon::Named("other".into());
+        assert_ne!(sig, tray_signature(std::slice::from_ref(&reiconed)));
+
+        assert_ne!(sig, tray_signature(&[base.clone(), base]));
+    }
+
+    #[test]
+    fn security_prompt_becomes_sticky_notification_with_remember_option() {
+        let i18n = luna::i18n::new("pl");
+        let prompt = luna::security::Prompt {
+            id: "firefox:mic".into(),
+            app: "firefox".into(),
+            name: "Firefox".into(),
+            capability: luna::security::Capability::Microphone,
+            remote: None,
+            created: 1,
+        };
+        let notice = security_notification(&prompt, false, &i18n);
+        assert_eq!(notice.timeout, 0.0, "prośba nie może wygasnąć sama");
+        assert_eq!(notice.security_prompt.as_deref(), Some("firefox:mic"));
+        let keys: Vec<&str> = notice.actions.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(
+            keys,
+            ["security-allow", "security-deny", "security-remember"]
+        );
+        assert_eq!(notice.actions[2].1, "Zapamiętaj dla tej aplikacji");
+        let remembered = security_notification(&prompt, true, &i18n);
+        assert_eq!(remembered.actions[2].1, "Zapamiętane dla tej aplikacji");
+
+        let mut notes = Notifications::new();
+        let mut map = HashMap::new();
+        let snapshot = luna::security::Snapshot {
+            activities: Vec::new(),
+            prompts: vec![prompt],
+        };
+        sync_security_notifications(&snapshot, &mut notes, &mut map, &i18n);
+        assert!(notes.security_prompt_visible("firefox:mic"));
+        assert_eq!(map.get("firefox:mic"), Some(&false));
+        // Akcje mieszczą się w karcie toasta (PL etykiety są najdłuższe).
+        let theme = libluna_core::Theme::dark();
+        let text = libluna_render::TextEngine::system();
+        let area = Rect::from_xywh(0.0, 48.0, 1280.0, 200.0);
+        let card = notes.rect(area, 0);
+        for rect in notes.action_rects(area, 0, &theme, &text) {
+            assert!(rect.x() >= card.x() + 6.0, "akcja wyszła za lewą krawędź");
+            assert!(rect.right() <= card.right() - 6.0);
+        }
+        notes.set_security_actions("firefox:mic", security_prompt_actions(true, &i18n));
+        for rect in notes.action_rects(area, 0, &theme, &text) {
+            assert!(
+                rect.x() >= card.x() + 6.0,
+                "zapamiętana akcja wyszła za lewo"
+            );
+            assert!(rect.right() <= card.right() - 6.0);
+        }
+
+        let empty = luna::security::Snapshot::default();
+        sync_security_notifications(&empty, &mut notes, &mut map, &i18n);
+        assert!(!notes.security_prompt_visible("firefox:mic"));
+        assert!(map.is_empty());
+        assert_eq!(notes.history_len(), 0);
     }
 }

@@ -36,7 +36,7 @@ const H: u32 = 740;
 /// większą część obrazu i napisy były czytelne po zmniejszeniu w dokumentacji.
 const POPUP_W: u32 = 1200;
 /// Wysokość kadru popupów (mieści kalendarz i centrum powiadomień).
-const POPUP_H: u32 = 520;
+const POPUP_H: u32 = 560;
 /// Nadpróbkowanie podglądów popupów (2×) — po zmniejszeniu w podglądzie
 /// dokumentacji napisy pozostają ostre (supersampling).
 const PREVIEW_SCALE: f64 = 2.0;
@@ -45,7 +45,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let icons = libluna_core::IconSettings::load();
     libluna_core::icons::set_active_icon_set(icons.effective_external());
     libluna_core::icons::set_active_icon_theme(icons.theme);
-    let theme = Theme::dark();
+    let theme = match std::env::var("LUNA_PREVIEW_STYLE") {
+        Ok(id) if !id.is_empty() => libluna_core::theme_file::load(&id)
+            .map(|patch| patch.build(Theme::dark()))
+            .unwrap_or_else(Theme::dark),
+        _ => Theme::dark(),
+    };
     let i18n = Rc::new(RefCell::new(luna::i18n::new("pl")));
     let apps = App::sample_with_i18n(Rc::clone(&i18n));
     let bar = Rect::from_xywh(0.0, 0.0, W as f64, THICKNESS);
@@ -432,7 +437,11 @@ fn save_at(
     };
     renderer.draw(&scene, scale, theme.colors.window_bg);
     let png = renderer.encode_png().ok_or("failed to encode PNG")?;
-    std::fs::write(path, png)?;
+    let path = match std::env::var("LUNA_PREVIEW_SUFFIX") {
+        Ok(suffix) if !suffix.is_empty() => path.replacen(".png", &format!("{suffix}.png"), 1),
+        _ => path.to_owned(),
+    };
+    std::fs::write(&path, png)?;
     println!("saved {path} ({phys_w}x{phys_h})");
     Ok(())
 }

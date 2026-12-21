@@ -13,7 +13,8 @@ use libluna_core::{Color, IconTheme, Point, Rect, Size, Theme, ThemePreference};
 use libluna_i18n::LunaI18n;
 use libluna_render::{ImageData, TextEngine, TextLayout};
 use libluna_widgets::{
-    paint_icon, paint_icon_themed, paint_named_icon, Hover, IconName, PaintCtx, Surface,
+    frosted_bg, glass, paint_icon, paint_icon_themed, paint_named_icon, paint_panel_edge,
+    paint_panel_shadow, Hover, IconName, PaintCtx, Surface,
 };
 
 use std::cell::RefCell;
@@ -1400,10 +1401,7 @@ pub fn power_item_at(bar: Rect, theme: &Theme, items: usize, p: Point) -> Option
 pub fn paint_power_menu(ctx: &mut PaintCtx, bar: Rect, labels: &[&str]) {
     let t = ctx.theme;
     let menu = power_menu_rect(bar, t, labels.len());
-    ctx.scene
-        .fill_rounded_rect(menu, t.radius.medium, t.colors.card_bg);
-    ctx.scene
-        .stroke_rounded_rect(menu, t.radius.medium, 1.0, t.colors.border);
+    paint_popup_surface(ctx, menu, t.radius.medium);
     let x = menu.x() + 6.0;
     let y = menu.y() + 6.0;
     let w = menu.width() - 12.0;
@@ -1455,10 +1453,7 @@ pub fn paint_session_menu(
 ) {
     let t = ctx.theme;
     let menu = session_menu_rect(bar, t);
-    ctx.scene
-        .fill_rounded_rect(menu, t.radius.medium, t.colors.card_bg);
-    ctx.scene
-        .stroke_rounded_rect(menu, t.radius.medium, 1.0, t.colors.border);
+    paint_popup_surface(ctx, menu, t.radius.medium);
     let x = menu.x() + 6.0;
     let y = menu.y() + 6.0;
     let w = menu.width() - 12.0;
@@ -1502,26 +1497,6 @@ pub const PANEL_ICON: f64 = 16.0;
 /// aplikacji (taskbar, launcher) zostają kolorowe, bo identyfikują program.
 fn panel_icon(ctx: &mut PaintCtx, name: IconName, rect: Rect, color: libluna_core::Color) {
     paint_icon_themed(ctx, name, rect, color, libluna_core::IconTheme::Monochrome);
-}
-
-/// Prostokąt przycisku otwierającego Quick Panel (na lewo od kropek i przełączników).
-pub fn quick_button_rect(
-    bar: Rect,
-    theme: &Theme,
-    text: &dyn TextLayout,
-    state: &PanelState,
-) -> Rect {
-    let left = workspace_rects(bar, theme, text, state)
-        .first()
-        .map(|r| r.x())
-        .or_else(|| toggle_rects(bar, theme, text, state).first().map(|r| r.x()))
-        .unwrap_or(bar.center().x);
-    Rect::from_xywh(
-        left - theme.spacing.sm - 24.0,
-        bar.center().y - 12.0,
-        24.0,
-        24.0,
-    )
 }
 
 // ── System tray (StatusNotifierItem) ──
@@ -1576,7 +1551,7 @@ pub fn tray_layout(
     state: &PanelState,
 ) -> TrayLayout {
     let t = theme;
-    // Prawa granica: na lewo od kropek przestrzeni (tray nie może ich zasłaniać).
+    // Prawa granica: na lewo od kropek przestrzeni (albo wskaźników).
     let right = workspace_rects(bar, t, text, state)
         .first()
         .map(|r| r.x())
@@ -1623,17 +1598,19 @@ pub fn tray_layout(
         }
         visible -= 1;
     }
-    // Overflow tylko wtedy, gdy naprawdę coś ukrywamy i mieści się na pasku.
-    let overflow = visible < total && available >= TRAY_ICON;
+    // Overflow tylko wtedy, gdy naprawdę coś ukrywamy i jest choć trochę miejsca.
+    // Na bardzo wąskim pasku przycisk zwęża się, żeby nie wszedł na zegar.
+    let overflow = visible < total && available > 0.0;
+    let overflow_w = TRAY_ICON.min(available.max(0.0));
 
     let cy = bar.center().y;
     let mut icons = Vec::with_capacity(visible);
     let mut x = right;
     let overflow_rect = if overflow {
         let r = Rect::from_xywh(
-            right - TRAY_ICON,
+            right - overflow_w,
             cy - TRAY_ICON / 2.0,
-            TRAY_ICON,
+            overflow_w,
             TRAY_ICON,
         );
         x = r.x() - TRAY_GAP;
@@ -1880,10 +1857,7 @@ pub fn paint_tray_context_menu(
     hover: Option<usize>,
 ) {
     let t = ctx.theme;
-    ctx.scene
-        .fill_rounded_rect(rect, t.radius.medium, t.colors.card_bg);
-    ctx.scene
-        .stroke_rounded_rect(rect, t.radius.medium, 1.0, t.colors.border);
+    paint_popup_surface(ctx, rect, t.radius.medium);
     let mut y = rect.y() + 6.0;
     for (i, row) in rows.iter().enumerate() {
         let h = tray_menu_row_h(row);
@@ -1935,9 +1909,9 @@ pub fn paint_tray_context_menu(
 }
 
 /// Szerokość panelu szybkich ustawień.
-pub const QUICK_W: f64 = 400.0;
+pub const QUICK_W: f64 = 420.0;
 /// Wysokość panelu szybkich ustawień.
-pub const QUICK_H: f64 = 492.0;
+pub const QUICK_H: f64 = 636.0;
 
 /// Prostokąt panelu szybkich ustawień.
 pub fn quick_panel_rect(bar: Rect, theme: &Theme) -> Rect {
@@ -1951,19 +1925,29 @@ pub fn quick_panel_rect(bar: Rect, theme: &Theme) -> Rect {
 }
 
 /// Rozmieszczenie elementów Quick Panelu (spójne dla rysowania i trafień).
+///
+/// Układ odpowiada karcie z paska: profil, 3×2 kafelków akcji, suwaki
+/// jasności i głośności, wiersz wyjścia audio, odtwarzacz i przyciski sesji.
 pub struct QuickLayout {
     pub header: Rect,
     pub avatar: Rect,
     /// `[0]` = przełącznik jasny/ciemny, `[1]` = Ustawienia systemu.
     pub header_buttons: [Rect; 2],
-    /// Wi-Fi, Bluetooth, Samolot, Nie przeszkadzać, Motyw, Zrzut ekranu.
+    /// Wi-Fi, Bluetooth, Samolot, Nie przeszkadzać, Tryb nocny, Oszczędzanie.
     pub tiles: [Rect; 6],
-    pub settings: Rect,
-    pub mute: Rect,
-    pub volume: Rect,
+    pub brightness_icon: Rect,
+    /// Tor suwaka jasności.
     pub brightness: Rect,
+    /// Klikalna ikona głośności (wyciszenie).
+    pub mute: Rect,
+    /// Tor suwaka głośności.
+    pub volume: Rect,
+    /// Wiersz wyjścia audio („Wyjście: …”).
+    pub output: Rect,
     pub media: Rect,
     pub media_art: Rect,
+    /// Pasek postępu odtwarzania.
+    pub media_progress: Rect,
     /// Poprzedni, play/pauza, następny.
     pub media_buttons: [Rect; 3],
     /// Zablokuj ekran, wyloguj, uruchom ponownie, wyłącz komputer.
@@ -1976,15 +1960,15 @@ pub fn quick_layout(rect: Rect, theme: &Theme) -> QuickLayout {
     let w = rect.width() - 2.0 * pad;
     let mut y = rect.y() + pad;
 
-    let header = Rect::from_xywh(x, y, w, 44.0);
-    let avatar = Rect::from_xywh(x, y, 44.0, 44.0);
-    let settings_btn = Rect::from_xywh(x + w - 36.0, y + 4.0, 36.0, 36.0);
-    let theme_btn = Rect::from_xywh(settings_btn.x() - 8.0 - 36.0, y + 4.0, 36.0, 36.0);
+    let header = Rect::from_xywh(x, y, w, 54.0);
+    let avatar = Rect::from_xywh(x, y + 3.0, 48.0, 48.0);
+    let settings_btn = Rect::from_xywh(x + w - 36.0, y + 9.0, 36.0, 36.0);
+    let theme_btn = Rect::from_xywh(settings_btn.x() - 8.0 - 36.0, y + 9.0, 36.0, 36.0);
     y = header.bottom() + 14.0;
 
     let gap = 8.0;
     let tw = (w - 2.0 * gap) / 3.0;
-    let th = 66.0;
+    let th = 78.0;
     let mut tiles = [Rect::ZERO; 6];
     for row in 0..2 {
         for col in 0..3 {
@@ -1998,46 +1982,42 @@ pub fn quick_layout(rect: Rect, theme: &Theme) -> QuickLayout {
     }
     y += 2.0 * th + gap + 14.0;
 
-    let settings = Rect::from_xywh(x, y, w, 108.0);
-    let inset = 12.0;
-    let track = Rect::from_xywh(
-        settings.x() + inset,
-        settings.y() + 34.0,
-        settings.width() - 2.0 * inset,
-        6.0,
+    // Suwaki leżą bezpośrednio na karcie (jak w projekcie): ikona, tor, wartość.
+    let track_x = x + 30.0;
+    let track_w = (w - 30.0 - 46.0).max(0.0);
+    let track_h = 6.0;
+    let row_h = 30.0;
+    let brightness_icon = Rect::from_xywh(x + 1.0, y + (row_h - 18.0) / 2.0, 18.0, 18.0);
+    let brightness = Rect::from_xywh(track_x, y + row_h / 2.0 - track_h / 2.0, track_w, track_h);
+    let volume_y = y + 38.0;
+    let mute = Rect::from_xywh(x - 3.0, volume_y + (row_h - 24.0) / 2.0, 24.0, 24.0);
+    let volume = Rect::from_xywh(
+        track_x,
+        volume_y + row_h / 2.0 - track_h / 2.0,
+        track_w,
+        track_h,
     );
-    let mute = Rect::from_xywh(
-        settings.right() - inset - 18.0,
-        settings.y() + 9.0,
-        18.0,
-        18.0,
-    );
-    let brightness = Rect::from_xywh(
-        settings.x() + inset,
-        settings.y() + 90.0,
-        settings.width() - 2.0 * inset,
-        6.0,
-    );
-    y = settings.bottom() + 12.0;
+    y += 68.0 + 12.0;
 
-    let media = Rect::from_xywh(x, y, w, 72.0);
-    let art = Rect::from_xywh(media.x() + 12.0, media.center().y - 24.0, 48.0, 48.0);
-    let next = Rect::from_xywh(
-        media.right() - 12.0 - 22.0,
-        media.center().y - 11.0,
-        22.0,
-        22.0,
-    );
-    let play = Rect::from_xywh(next.x() - 8.0 - 32.0, media.center().y - 16.0, 32.0, 32.0);
-    let prev = Rect::from_xywh(play.x() - 8.0 - 22.0, media.center().y - 11.0, 22.0, 22.0);
+    let output = Rect::from_xywh(x, y, w, 42.0);
+    y = output.bottom() + 12.0;
+
+    let media = Rect::from_xywh(x, y, w, 150.0);
+    let art = Rect::from_xywh(media.x() + 12.0, media.y() + 12.0, 64.0, 64.0);
+    let text_x = art.right() + 14.0;
+    let progress_w = (media.right() - 12.0 - 68.0 - text_x).max(0.0);
+    let progress = Rect::from_xywh(text_x, media.y() + 68.0, progress_w, 4.0);
+    let play = Rect::from_xywh(media.center().x - 20.0, media.y() + 100.0, 40.0, 40.0);
+    let next = Rect::from_xywh(play.right() + 22.0, play.center().y - 12.0, 24.0, 24.0);
+    let prev = Rect::from_xywh(play.x() - 22.0 - 24.0, play.center().y - 12.0, 24.0, 24.0);
     y = media.bottom() + 12.0;
 
     let sw = (w - 3.0 * gap) / 4.0;
     let session = [
-        Rect::from_xywh(x, y, sw, 40.0),
-        Rect::from_xywh(x + sw + gap, y, sw, 40.0),
-        Rect::from_xywh(x + 2.0 * (sw + gap), y, sw, 40.0),
-        Rect::from_xywh(x + 3.0 * (sw + gap), y, sw, 40.0),
+        Rect::from_xywh(x, y, sw, 58.0),
+        Rect::from_xywh(x + sw + gap, y, sw, 58.0),
+        Rect::from_xywh(x + 2.0 * (sw + gap), y, sw, 58.0),
+        Rect::from_xywh(x + 3.0 * (sw + gap), y, sw, 58.0),
     ];
 
     QuickLayout {
@@ -2045,12 +2025,14 @@ pub fn quick_layout(rect: Rect, theme: &Theme) -> QuickLayout {
         avatar,
         header_buttons: [theme_btn, settings_btn],
         tiles,
-        settings,
-        mute,
-        volume: track,
+        brightness_icon,
         brightness,
+        mute,
+        volume,
+        output,
         media,
         media_art: art,
+        media_progress: progress,
         media_buttons: [prev, play, next],
         session,
     }
@@ -2071,6 +2053,8 @@ pub enum QuickHit {
     NightLight,
     /// Oszczędzanie energii.
     PowerSaver,
+    /// Wiersz wyjścia audio.
+    Output,
     Mute,
     Volume(u8),
     Brightness(u8),
@@ -2174,6 +2158,9 @@ pub fn quick_hit(rect: Rect, theme: &Theme, p: Point) -> Option<QuickHit> {
     if let Some(v) = slider_value(l.brightness, p) {
         return Some(QuickHit::Brightness(v));
     }
+    if l.output.contains(p) {
+        return Some(QuickHit::Output);
+    }
     if l.media_buttons[0].contains(p) {
         return Some(QuickHit::MediaPrevious);
     }
@@ -2206,6 +2193,8 @@ fn paint_thin_slider(ctx: &mut PaintCtx, track: Rect, pct: u8, enabled: bool, ho
         radius,
         if hovered {
             libluna_widgets::hover_fill(t)
+        } else if glass::enabled(t) {
+            frosted_bg(t, t.colors.view_bg)
         } else {
             t.colors.view_bg
         },
@@ -2247,110 +2236,186 @@ fn fitted_size(
     size
 }
 
-/// Jeden kafelek Quick Panelu (tytuł, opcjonalna druga linia, podtytuł).
+/// Prosty wektor samolotu rysowany w kafelku „Airplane” (brak osobnej ikony w zestawie).
+fn paint_quick_plane(ctx: &mut PaintCtx, rect: Rect, color: Color) {
+    let px = |x: f64| rect.x() + rect.width() * x / 24.0;
+    let py = |y: f64| rect.y() + rect.height() * y / 24.0;
+    let p = |x: f64, y: f64| Point::new(px(x), py(y));
+    ctx.scene.fill_polygon(
+        &[
+            p(12.0, 2.5),
+            p(13.6, 8.0),
+            p(21.5, 12.0),
+            p(21.5, 13.5),
+            p(13.6, 11.5),
+            p(13.0, 18.0),
+            p(16.0, 20.2),
+            p(16.0, 21.5),
+            p(12.0, 20.3),
+            p(8.0, 21.5),
+            p(8.0, 20.2),
+            p(11.0, 18.0),
+            p(10.4, 11.5),
+            p(2.5, 13.5),
+            p(2.5, 12.0),
+            p(10.4, 8.0),
+        ],
+        color,
+    );
+}
+
+/// Ikona słuchawek w wierszu wyjścia audio (brak w zestawie wektorowym).
+fn paint_quick_headphones(ctx: &mut PaintCtx, rect: Rect, color: Color) {
+    let p = |x: f64, y: f64| {
+        Point::new(
+            rect.x() + rect.width() * x / 24.0,
+            rect.y() + rect.height() * y / 24.0,
+        )
+    };
+    let w = (rect.width() * 0.08).max(1.4);
+    let arc: Vec<Point> = (0..=20)
+        .map(|i| {
+            let angle = std::f64::consts::PI + i as f64 * std::f64::consts::PI / 20.0;
+            p(12.0 + 7.5 * angle.cos(), 13.0 + 8.0 * angle.sin())
+        })
+        .collect();
+    ctx.scene.stroke_polyline(&arc, w, color);
+    let left = Rect::from_xywh(
+        rect.x() + rect.width() * 4.0 / 24.0,
+        rect.y() + rect.height() * 12.0 / 24.0,
+        rect.width() * 4.5 / 24.0,
+        rect.height() * 8.0 / 24.0,
+    );
+    let right = Rect::from_xywh(
+        rect.x() + rect.width() * 15.5 / 24.0,
+        rect.y() + rect.height() * 12.0 / 24.0,
+        rect.width() * 4.5 / 24.0,
+        rect.height() * 8.0 / 24.0,
+    );
+    ctx.scene.fill_rounded_rect(left, w, color);
+    ctx.scene.fill_rounded_rect(right, w, color);
+}
+
+/// Serduszko „polub utwór” w karcie odtwarzacza.
+fn paint_quick_heart(ctx: &mut PaintCtx, rect: Rect, color: Color) {
+    let p = |x: f64, y: f64| {
+        Point::new(
+            rect.x() + rect.width() * x / 16.0,
+            rect.y() + rect.height() * y / 16.0,
+        )
+    };
+    let outline = [
+        p(8.0, 13.6),
+        p(2.6, 8.4),
+        p(2.2, 5.6),
+        p(3.8, 3.4),
+        p(6.2, 3.2),
+        p(8.0, 5.2),
+        p(9.8, 3.2),
+        p(12.2, 3.4),
+        p(13.8, 5.6),
+        p(13.4, 8.4),
+        p(8.0, 13.6),
+    ];
+    ctx.scene
+        .stroke_polyline(&outline, (rect.width() * 0.09).max(1.3), color);
+}
+
+/// Jeden kafelek Quick Panelu: ikona u góry, tytuł i podtytuł pod nią.
 fn paint_quick_tile(
     ctx: &mut PaintCtx,
     rect: Rect,
+    icon: Option<IconName>,
     title: &str,
-    second: Option<&str>,
     subtitle: &str,
     active: bool,
     hovered: bool,
 ) {
     let t = ctx.theme;
-    let (bg, fg, sub_fg) = if active {
-        (
-            t.colors.accent.scale_alpha(0.14),
-            t.colors.accent,
-            t.colors.accent.scale_alpha(0.82),
-        )
+    let fg = if active {
+        t.colors.accent_fg
     } else {
-        (
-            if hovered {
-                libluna_widgets::hover_fill(t)
-            } else {
-                t.colors.shade
-            },
-            t.colors.text,
-            t.colors.dim_text,
-        )
+        t.colors.text
     };
-    ctx.scene.fill_rounded_rect(rect, t.radius.medium, bg);
-    ctx.scene.stroke_rounded_rect(
-        rect,
-        t.radius.medium,
-        if hovered { 1.5 } else { 1.0 },
-        if active {
-            t.colors.accent
-        } else if hovered {
-            t.colors.accent.scale_alpha(0.55)
-        } else {
-            t.colors.border
-        },
-    );
+    let sub_fg = if active {
+        t.colors.accent_fg.scale_alpha(0.82)
+    } else {
+        t.colors.dim_text
+    };
+    if active {
+        ctx.scene
+            .fill_rounded_rect(rect, t.radius.medium, t.colors.accent);
+        if hovered {
+            ctx.scene
+                .fill_rounded_rect(rect, t.radius.medium, Color::WHITE.with_alpha(0.08));
+        }
+    } else {
+        paint_inner_surface(ctx, rect, t.radius.medium);
+        if hovered {
+            ctx.scene
+                .fill_rounded_rect(rect, t.radius.medium, libluna_widgets::hover_fill(t));
+            ctx.scene.stroke_rounded_rect(
+                rect,
+                t.radius.medium,
+                1.5,
+                t.colors.accent.scale_alpha(0.55),
+            );
+        }
+    }
+    if glass::enabled(t) {
+        paint_panel_edge(ctx, rect, t.radius.medium);
+    }
+
+    let icon_side = 18.0;
+    let icon_rect = Rect::from_xywh(rect.x() + 12.0, rect.y() + 12.0, icon_side, icon_side);
+    match icon {
+        Some(icon) => panel_icon(ctx, icon, icon_rect, fg),
+        None => paint_quick_plane(ctx, icon_rect, fg),
+    }
 
     let inner = Rect::from_xywh(
-        rect.x() + 10.0,
+        rect.x() + 12.0,
         rect.y(),
-        (rect.width() - 20.0).max(0.0),
+        (rect.width() - 24.0).max(0.0),
         rect.height(),
     );
     ctx.scene.push_clip(inner);
     let title_sz = t.typography.body.size - 1.0;
     let sub_sz = t.typography.caption.size - 1.0;
-    if let Some(second) = second {
-        let size = fitted_size(
-            title,
-            inner.width(),
-            title_sz - 1.0,
-            10.0,
-            weight::BOLD,
-            ctx.text,
-        );
-        let size = fitted_size(second, inner.width(), size, 10.0, weight::BOLD, ctx.text);
-        let first = ellipsize(title, inner.width(), size, weight::BOLD, ctx.text);
-        let second = ellipsize(second, inner.width(), size, weight::BOLD, ctx.text);
-        ctx.label_left(inner.x(), rect.y() + 16.0, &first, size, weight::BOLD, fg);
-        ctx.label_left(inner.x(), rect.y() + 32.0, &second, size, weight::BOLD, fg);
-        let sub_size = fitted_size(
-            subtitle,
-            inner.width(),
-            sub_sz,
-            9.5,
-            weight::NORMAL,
-            ctx.text,
-        );
-        let subtitle = ellipsize(subtitle, inner.width(), sub_size, weight::NORMAL, ctx.text);
-        ctx.label_left(
-            inner.x(),
-            rect.y() + 52.0,
-            &subtitle,
-            sub_size,
-            weight::NORMAL,
-            sub_fg,
-        );
-    } else {
-        let size = fitted_size(title, inner.width(), title_sz, 10.0, weight::BOLD, ctx.text);
-        let sub_size = fitted_size(
-            subtitle,
-            inner.width(),
-            sub_sz,
-            9.5,
-            weight::NORMAL,
-            ctx.text,
-        );
-        let title = ellipsize(title, inner.width(), size, weight::BOLD, ctx.text);
-        let subtitle = ellipsize(subtitle, inner.width(), sub_size, weight::NORMAL, ctx.text);
-        ctx.label_left(inner.x(), rect.y() + 25.0, &title, size, weight::BOLD, fg);
-        ctx.label_left(
-            inner.x(),
-            rect.y() + 46.0,
-            &subtitle,
-            sub_size,
-            weight::NORMAL,
-            sub_fg,
-        );
-    }
+    let title_size = fitted_size(
+        title,
+        inner.width(),
+        title_sz,
+        10.0,
+        weight::MEDIUM,
+        ctx.text,
+    );
+    let title = ellipsize(title, inner.width(), title_size, weight::MEDIUM, ctx.text);
+    ctx.label_left(
+        inner.x(),
+        rect.y() + 42.0,
+        &title,
+        title_size,
+        weight::MEDIUM,
+        fg,
+    );
+    let sub_size = fitted_size(
+        subtitle,
+        inner.width(),
+        sub_sz,
+        9.0,
+        weight::NORMAL,
+        ctx.text,
+    );
+    let subtitle = ellipsize(subtitle, inner.width(), sub_size, weight::NORMAL, ctx.text);
+    ctx.label_left(
+        inner.x(),
+        rect.y() + 60.0,
+        &subtitle,
+        sub_size,
+        weight::NORMAL,
+        sub_fg,
+    );
     ctx.scene.pop_clip();
 }
 
@@ -2360,6 +2425,10 @@ pub struct QuickMedia<'a> {
     pub title: &'a str,
     pub artist: &'a str,
     pub playing: bool,
+    /// Bieżąca pozycja utworu w sekundach.
+    pub position_secs: u64,
+    /// Długość utworu w sekundach (0 = nieznana).
+    pub duration_secs: u64,
 }
 
 /// Dane do narysowania Quick Panelu.
@@ -2404,8 +2473,30 @@ pub fn paint_quick_panel(
     let l = quick_layout(rect, t);
     let hit = hover.position().and_then(|p| quick_hit(rect, t, p));
     Surface::card().paint(ctx, rect);
+    if glass::enabled(t) {
+        ctx.scene.push_clip_rounded(rect, t.radius.large);
+        paint_soft_glow(
+            ctx,
+            Point::new(rect.right() - 36.0, rect.y() + 32.0),
+            170.0,
+            t.colors.accent,
+            0.014,
+        );
+        paint_soft_glow(
+            ctx,
+            Point::new(rect.x() + 24.0, rect.bottom() - 20.0),
+            150.0,
+            t.colors.accent,
+            0.010,
+        );
+        ctx.scene.pop_clip();
+        paint_panel_edge(ctx, rect, t.radius.large);
+    }
 
     // ── Nagłówek: awatar, użytkownik, bateria, przyciski ──
+    if glass::enabled(t) {
+        paint_soft_glow(ctx, l.avatar.center(), 34.0, t.colors.accent, 0.10);
+    }
     if let Some(image) = data.avatar {
         paint_avatar_image(ctx, l.avatar, image);
     } else {
@@ -2438,7 +2529,7 @@ pub fn paint_quick_panel(
     );
     ctx.label_left(
         text_x,
-        l.header.y() + 14.0,
+        l.header.y() + 20.0,
         &name,
         t.typography.heading.size,
         weight::BOLD,
@@ -2471,7 +2562,7 @@ pub fn paint_quick_panel(
     );
     ctx.label_left(
         text_x,
-        l.header.y() + 32.0,
+        l.header.y() + 38.0,
         &subtitle,
         t.typography.caption.size,
         weight::NORMAL,
@@ -2479,18 +2570,6 @@ pub fn paint_quick_panel(
     );
 
     {
-        let header_hover = |i: usize, current: Option<QuickHit>| {
-            let target = if i == 0 {
-                QuickHit::Theme
-            } else {
-                QuickHit::Settings
-            };
-            if current == Some(target) {
-                libluna_widgets::hover_fill(t)
-            } else {
-                t.colors.view_bg
-            }
-        };
         for (i, (r, icon)) in l
             .header_buttons
             .iter()
@@ -2504,8 +2583,17 @@ pub fn paint_quick_panel(
             ])
             .enumerate()
         {
-            ctx.scene
-                .fill_rounded_rect(*r, t.radius.medium, header_hover(i, hit));
+            let target = if i == 0 {
+                QuickHit::Theme
+            } else {
+                QuickHit::Settings
+            };
+            if hit == Some(target) {
+                ctx.scene
+                    .fill_rounded_rect(*r, t.radius.medium, libluna_widgets::hover_fill(t));
+            } else {
+                paint_inner_surface(ctx, *r, t.radius.medium);
+            }
             let sz = 20.0;
             // Ciemny motyw zaznaczamy akcentem — od razu widać stan przełącznika.
             let fg = if i == 0 && data.dark {
@@ -2551,10 +2639,10 @@ pub fn paint_quick_panel(
     };
     let on = i18n.tr("On").to_owned();
     let off = i18n.tr("Off").to_owned();
-    let tiles: [(String, Option<String>, String, bool); 6] = [
+    let tiles: [(Option<IconName>, String, String, bool); 6] = [
         (
+            Some(IconName::Wifi),
             "Wi-Fi".to_owned(),
-            None,
             if data.wifi_on {
                 data.ssid.unwrap_or(&on).to_owned()
             } else {
@@ -2562,10 +2650,15 @@ pub fn paint_quick_panel(
             },
             data.wifi_on,
         ),
-        ("Bluetooth".to_owned(), None, bt_subtitle, bt_active),
         (
-            i18n.tr("Airplane").to_owned(),
+            Some(IconName::Bluetooth),
+            "Bluetooth".to_owned(),
+            bt_subtitle,
+            bt_active,
+        ),
+        (
             None,
+            i18n.tr("Airplane").to_owned(),
             if data.airplane {
                 on.clone()
             } else {
@@ -2574,20 +2667,20 @@ pub fn paint_quick_panel(
             data.airplane,
         ),
         (
-            i18n.tr("Do not").to_owned(),
-            Some(i18n.tr("disturb").to_owned()),
+            Some(IconName::Bell),
+            i18n.tr("Do not disturb").to_owned(),
             if data.dnd { on.clone() } else { off.clone() },
             data.dnd,
         ),
         (
+            Some(IconName::Moon),
             i18n.tr("Night light").to_owned(),
-            None,
             night_subtitle,
             night_on,
         ),
         (
+            Some(IconName::Battery),
             i18n.tr("Power saver").to_owned(),
-            None,
             power_subtitle,
             data.power_saver,
         ),
@@ -2600,107 +2693,31 @@ pub fn paint_quick_panel(
         QuickHit::NightLight,
         QuickHit::PowerSaver,
     ];
-    for ((r, (title, second, subtitle, active)), target) in
+    for ((r, (icon, title, subtitle, active)), target) in
         l.tiles.iter().zip(tiles.iter()).zip(tile_hits)
     {
         paint_quick_tile(
             ctx,
             *r,
+            *icon,
             title,
-            second.as_deref(),
             subtitle,
             *active,
             hit == Some(target),
         );
     }
 
-    // ── Dźwięk i jasność ──
-    ctx.scene
-        .fill_rounded_rect(l.settings, t.radius.medium, t.colors.view_bg);
-    let sound_label = i18n.tr("Sound and volume").to_owned();
-    ctx.label_left(
-        l.settings.x() + 12.0,
-        l.settings.y() + 18.0,
-        &sound_label,
-        t.typography.body.size,
-        weight::BOLD,
-        t.colors.text,
-    );
-    if hit == Some(QuickHit::Mute) {
-        ctx.scene.fill_rounded_rect(
-            Rect::from_xywh(l.mute.x() - 4.0, l.mute.y() - 4.0, 26.0, 26.0),
-            6.0,
-            libluna_widgets::hover_fill(t),
-        );
-    }
-    panel_icon(
-        ctx,
-        IconName::Volume,
-        Rect::from_xywh(l.mute.x() + 1.0, l.mute.y() + 1.0, 18.0, 18.0),
-        if data.muted {
-            t.colors.dim_text
-        } else {
-            t.colors.text
-        },
-    );
-    ctx.label_right(
-        l.mute.x() - 8.0,
-        l.mute.center().y,
-        &format!("{}%", data.volume),
-        t.typography.caption.size,
-        weight::MEDIUM,
-        if data.muted {
-            t.colors.dim_text
-        } else {
-            t.colors.text
-        },
-    );
-    paint_thin_slider(
-        ctx,
-        l.volume,
-        data.volume,
-        !data.muted,
-        matches!(hit, Some(QuickHit::Volume(_))),
-    );
-
-    let sink = match data.sink {
-        Some(s) => i18n.tr_args("Output: {name}", &[("name", s)]),
-        None => i18n.tr("Output: default").to_owned(),
-    };
-    let sink = ellipsize(
-        &sink,
-        l.settings.width() - 24.0,
-        t.typography.caption.size,
-        weight::NORMAL,
-        ctx.text,
-    );
-    ctx.label_left(
-        l.settings.x() + 12.0,
-        l.settings.y() + 58.0,
-        &sink,
-        t.typography.caption.size,
-        weight::NORMAL,
-        t.colors.dim_text,
-    );
-
+    // ── Jasność i głośność (bezpośrednio na karcie) ──
     let brightness = data.brightness;
     let brightness_fg = if brightness.is_some() {
         t.colors.text
     } else {
         t.colors.dim_text
     };
-    let brightness_label = i18n.tr("Brightness").to_owned();
-    ctx.label_left(
-        l.settings.x() + 12.0,
-        l.settings.y() + 78.0,
-        &brightness_label,
-        t.typography.body.size,
-        weight::BOLD,
-        brightness_fg,
-    );
+    panel_icon(ctx, IconName::Brightness, l.brightness_icon, brightness_fg);
     ctx.label_right(
-        l.settings.right() - 12.0,
-        l.settings.y() + 78.0,
+        l.brightness.right() + 46.0,
+        l.brightness.center().y,
         &brightness
             .map(|v| format!("{v}%"))
             .unwrap_or_else(|| "—".to_owned()),
@@ -2716,9 +2733,80 @@ pub fn paint_quick_panel(
         matches!(hit, Some(QuickHit::Brightness(_))),
     );
 
+    let volume_fg = if data.muted {
+        t.colors.dim_text
+    } else {
+        t.colors.text
+    };
+    if hit == Some(QuickHit::Mute) {
+        ctx.scene
+            .fill_rounded_rect(l.mute, t.radius.small, libluna_widgets::hover_fill(t));
+    }
+    panel_icon(
+        ctx,
+        IconName::Volume,
+        Rect::from_xywh(l.mute.center().x - 9.0, l.mute.center().y - 9.0, 18.0, 18.0),
+        volume_fg,
+    );
+    ctx.label_right(
+        l.volume.right() + 46.0,
+        l.volume.center().y,
+        &format!("{}%", data.volume),
+        t.typography.caption.size,
+        weight::MEDIUM,
+        volume_fg,
+    );
+    paint_thin_slider(
+        ctx,
+        l.volume,
+        data.volume,
+        !data.muted,
+        matches!(hit, Some(QuickHit::Volume(_))),
+    );
+
+    // ── Wiersz wyjścia audio ──
+    paint_inner_surface(ctx, l.output, t.radius.medium);
+    if hit == Some(QuickHit::Output) {
+        ctx.scene
+            .fill_rounded_rect(l.output, t.radius.medium, libluna_widgets::hover_fill(t));
+    }
+    let hp_icon = Rect::from_xywh(l.output.x() + 12.0, l.output.center().y - 9.0, 18.0, 18.0);
+    paint_quick_headphones(ctx, hp_icon, t.colors.text);
+    let sink = match data.sink {
+        Some(s) => i18n.tr_args("Output: {name}", &[("name", s)]),
+        None => i18n.tr("Output: default").to_owned(),
+    };
+    let sink_x = hp_icon.right() + 10.0;
+    let sink_w = (l.output.right() - 12.0 - 18.0 - sink_x).max(0.0);
+    let sink = ellipsize(
+        &sink,
+        sink_w,
+        t.typography.body.size - 1.0,
+        weight::NORMAL,
+        ctx.text,
+    );
+    ctx.label_left(
+        sink_x,
+        l.output.center().y,
+        &sink,
+        t.typography.body.size - 1.0,
+        weight::NORMAL,
+        t.colors.text,
+    );
+    panel_icon(
+        ctx,
+        IconName::ChevronRight,
+        Rect::from_xywh(
+            l.output.right() - 12.0 - 16.0,
+            l.output.center().y - 8.0,
+            16.0,
+            16.0,
+        ),
+        t.colors.dim_text,
+    );
+
     // ── Odtwarzacz ──
-    ctx.scene
-        .fill_rounded_rect(l.media, t.radius.medium, t.colors.view_bg);
+    paint_inner_surface(ctx, l.media, t.radius.medium);
     ctx.scene.fill_rounded_rect(
         l.media_art,
         t.radius.small,
@@ -2728,10 +2816,10 @@ pub fn paint_quick_panel(
         ctx,
         IconName::Music,
         Rect::from_xywh(
-            l.media_art.center().x - 12.0,
-            l.media_art.center().y - 12.0,
-            24.0,
-            24.0,
+            l.media_art.center().x - 14.0,
+            l.media_art.center().y - 14.0,
+            28.0,
+            28.0,
         ),
         t.colors.accent,
     );
@@ -2750,8 +2838,8 @@ pub fn paint_quick_panel(
     } else {
         i18n.tr(artist).to_owned()
     };
-    let media_text_x = l.media_art.right() + 12.0;
-    let media_text_w = (l.media_buttons[0].x() - 8.0 - media_text_x).max(0.0);
+    let media_text_x = l.media_art.right() + 14.0;
+    let media_text_w = (l.media.right() - 12.0 - 26.0 - media_text_x).max(0.0);
     let title = ellipsize(
         &title,
         media_text_w,
@@ -2783,6 +2871,52 @@ pub fn paint_quick_panel(
         l.media.y() + 47.0,
         &artist,
         t.typography.caption.size,
+        weight::NORMAL,
+        t.colors.dim_text,
+    );
+    paint_quick_heart(
+        ctx,
+        Rect::from_xywh(
+            l.media.right() - 12.0 - 16.0,
+            l.media.y() + 14.0,
+            16.0,
+            16.0,
+        ),
+        if has_media {
+            t.colors.text
+        } else {
+            t.colors.dim_text
+        },
+    );
+
+    let (position_secs, duration_secs) = data
+        .media
+        .map(|m| (m.position_secs, m.duration_secs))
+        .unwrap_or((0, 0));
+    let progress_pct = if duration_secs > 0 {
+        ((position_secs as f64 / duration_secs as f64) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8
+    } else {
+        0
+    };
+    paint_thin_slider(
+        ctx,
+        l.media_progress,
+        progress_pct,
+        has_media && duration_secs > 0,
+        false,
+    );
+    let time = format!(
+        "{} / {}",
+        format_media_time(position_secs),
+        format_media_time(duration_secs)
+    );
+    ctx.label_right(
+        l.media.right() - 12.0,
+        l.media_progress.center().y,
+        &time,
+        t.typography.caption.size - 1.0,
         weight::NORMAL,
         t.colors.dim_text,
     );
@@ -2838,7 +2972,7 @@ pub fn paint_quick_panel(
         } else {
             IconName::Play
         },
-        Rect::from_xywh(play.center().x - 9.0, play.center().y - 9.0, 18.0, 18.0),
+        Rect::from_xywh(play.center().x - 10.0, play.center().y - 10.0, 20.0, 20.0),
         if has_media {
             t.colors.accent_fg
         } else {
@@ -2847,43 +2981,61 @@ pub fn paint_quick_panel(
     );
 
     // ── Sesja ──
-    for (i, (r, label)) in l
+    let session_items = [
+        (IconName::Lock, i18n.tr("Lock")),
+        (IconName::User, i18n.tr("Log out")),
+        (IconName::Refresh, i18n.tr("Reboot")),
+        (IconName::Power, i18n.tr("Power off")),
+    ];
+    for (i, ((r, (icon, label)), target)) in l
         .session
         .iter()
+        .zip(session_items.iter())
         .zip([
-            i18n.tr("Lock"),
-            i18n.tr("Log out"),
-            i18n.tr("Reboot"),
-            i18n.tr("Power off"),
+            QuickHit::Lock,
+            QuickHit::Logout,
+            QuickHit::Reboot,
+            QuickHit::PowerOff,
         ])
         .enumerate()
     {
-        let target = match i {
-            0 => QuickHit::Lock,
-            1 => QuickHit::Logout,
-            2 => QuickHit::Reboot,
-            _ => QuickHit::PowerOff,
-        };
-        ctx.scene.fill_rounded_rect(
-            *r,
-            t.radius.medium,
+        let primary = i == 3;
+        if primary {
+            ctx.scene
+                .fill_rounded_rect(*r, t.radius.medium, t.colors.accent);
             if hit == Some(target) {
-                libluna_widgets::hover_fill(t)
-            } else {
-                t.colors.view_bg
-            },
+                ctx.scene
+                    .fill_rounded_rect(*r, t.radius.medium, Color::WHITE.with_alpha(0.10));
+            }
+        } else {
+            paint_inner_surface(ctx, *r, t.radius.medium);
+            if hit == Some(target) {
+                ctx.scene
+                    .fill_rounded_rect(*r, t.radius.medium, libluna_widgets::hover_fill(t));
+            }
+        }
+        let fg = if primary {
+            t.colors.accent_fg
+        } else {
+            t.colors.text
+        };
+        let isz = 16.0;
+        panel_icon(
+            ctx,
+            *icon,
+            Rect::from_xywh(r.center().x - isz / 2.0, r.y() + 12.0, isz, isz),
+            fg,
         );
         let size = t.typography.caption.size - 1.0;
-        let label = ellipsize(&label, r.width() - 8.0, size, weight::MEDIUM, ctx.text);
-        ctx.label_center(
-            r.center().x,
-            r.center().y,
-            &label,
-            size,
-            weight::MEDIUM,
-            t.colors.text,
-        );
+        let label_w = (r.width() - 10.0).max(0.0);
+        let label = ellipsize(label, label_w, size, weight::MEDIUM, ctx.text);
+        ctx.label_center(r.center().x, r.y() + 39.0, &label, size, weight::MEDIUM, fg);
     }
+}
+
+/// Formatuje czas utworu jako `m:ss`.
+fn format_media_time(secs: u64) -> String {
+    format!("{}:{:02}", secs / 60, secs % 60)
 }
 
 // ── Popup Dźwięk / Głośność ──
@@ -3490,6 +3642,11 @@ pub fn wifi_popup_hit(
 
 // ── Popup Kalendarz i Zegar ──
 
+/// Szerokość karty kalendarza.
+const CALENDAR_W: f64 = 320.0;
+/// Wysokość karty kalendarza (siatka, najbliższe wydarzenia i przycisk).
+const CALENDAR_H: f64 = 492.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CalendarAction {
     PrevMonth,
@@ -3499,13 +3656,82 @@ pub enum CalendarAction {
     OpenApp,
 }
 
+/// Wpis w sekcji „Nadchodzące wydarzenia” pod siatką kalendarza.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CalendarUpcoming {
+    day: u32,
+    time: Option<u32>,
+    holiday: bool,
+    label: String,
+}
+
+/// Zbiera święta i wydarzenia z wyświetlanego miesiąca, od dziś w górę
+/// (dla innych miesięcy — od pierwszego dnia).
+fn calendar_upcoming(
+    month_holidays: &[Holiday],
+    view_year: i64,
+    view_month: u32,
+    today_year: i64,
+    today_month: u32,
+    today_day: u32,
+    events: &[CalendarEvent],
+) -> Vec<CalendarUpcoming> {
+    let start_day = if view_year == today_year && view_month == today_month {
+        today_day
+    } else {
+        1
+    };
+    let mut items: Vec<CalendarUpcoming> = month_holidays
+        .iter()
+        .filter(|holiday| {
+            holiday.date.year as i64 == view_year
+                && holiday.date.month == view_month
+                && holiday.date.day >= start_day
+        })
+        .map(|holiday| CalendarUpcoming {
+            day: holiday.date.day,
+            time: None,
+            holiday: true,
+            label: holiday.name.to_owned(),
+        })
+        .collect();
+    for event in events {
+        let mut parts = event.date.split('-');
+        let (Some(year), Some(month), Some(day)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let (Ok(year), Ok(month), Ok(day)) = (
+            year.parse::<i64>(),
+            month.parse::<u32>(),
+            day.parse::<u32>(),
+        ) else {
+            continue;
+        };
+        if year == view_year && month == view_month && day >= start_day {
+            items.push(CalendarUpcoming {
+                day,
+                time: event.start_minute,
+                holiday: false,
+                label: event.title.clone(),
+            });
+        }
+    }
+    items.sort_by_key(|item| {
+        (
+            item.day,
+            item.time.unwrap_or(0),
+            if item.holiday { 0 } else { 1 },
+        )
+    });
+    items
+}
+
 pub fn calendar_popup_rect(bar: Rect, _theme: &Theme) -> Rect {
-    let w = 320.0;
-    // Więcej miejsca na plan dnia i „Otwórz kalendarz”.
-    let h = 424.0;
     let pad = 6.0;
-    let x = (bar.center().x - w / 2.0).clamp(10.0, (bar.right() - w - 10.0).max(10.0));
-    Rect::from_xywh(x, bar.bottom() + pad, w, h)
+    let x = (bar.center().x - CALENDAR_W / 2.0)
+        .clamp(10.0, (bar.right() - CALENDAR_W - 10.0).max(10.0));
+    Rect::from_xywh(x, bar.bottom() + pad, CALENDAR_W, CALENDAR_H)
 }
 
 /// Nazwa miesiąca w języku interfejsu (1 = styczeń).
@@ -3767,8 +3993,16 @@ pub fn paint_calendar_popup_with_events(
                 cy,
                 &day.to_string(),
                 t.typography.caption.size,
-                weight::NORMAL,
-                t.colors.text,
+                if has_holiday {
+                    weight::MEDIUM
+                } else {
+                    weight::NORMAL
+                },
+                if has_holiday {
+                    t.colors.warning
+                } else {
+                    t.colors.text
+                },
             );
         }
         if has_event {
@@ -3791,104 +4025,100 @@ pub fn paint_calendar_popup_with_events(
         }
     }
 
-    // Plan wybranego dnia + skrót do pełnego kalendarza.
-    let list_day = selected_day
-        .or_else(|| (view_year == today_year && view_month == today_month).then_some(today_day));
+    // Nadchodzące święta i wydarzenia + skrót do pełnego kalendarza.
     let list_top = grid_start_y + 6.0 * cell_h + 4.0;
     let open = calendar_open_button_rect(rect, t);
-    let list_bottom = open.y() - 6.0;
-    if let Some(day) = list_day {
-        let key = format!("{view_year:04}-{view_month:02}-{day:02}");
-        let mut day_events: Vec<&CalendarEvent> =
-            events.iter().filter(|event| event.date == key).collect();
-        day_events.sort_by_key(|event| event.start_minute.unwrap_or(0));
-        let day_holidays: Vec<&Holiday> = month_holidays
-            .iter()
-            .filter(|holiday| holiday.date.day == day)
-            .collect();
-        let mut ey = list_top + 8.0;
-        let mut shown_events = 0usize;
-
-        if let Some(holiday) = day_holidays.first() {
-            ctx.scene
-                .fill_circle(Point::new(rect.x() + pad + 4.0, ey), 3.0, t.colors.warning);
+    let list_bottom = open.y() - 8.0;
+    let header_y = list_top + 8.0;
+    let upcoming_label = i18n.tr("Upcoming events").to_owned();
+    ctx.label_left(
+        rect.x() + pad,
+        header_y,
+        &upcoming_label,
+        t.typography.caption.size - 1.0,
+        weight::BOLD,
+        t.colors.dim_text,
+    );
+    let upcoming = calendar_upcoming(
+        &month_holidays,
+        view_year,
+        view_month,
+        today_year,
+        today_month,
+        today_day,
+        events,
+    );
+    let rows_top = header_y + 16.0;
+    let row_h = 30.0;
+    let row_gap = 4.0;
+    let available = (list_bottom - rows_top).max(0.0);
+    let max_rows = (((available + row_gap) / (row_h + row_gap)).floor() as usize).clamp(1, 2);
+    if upcoming.is_empty() {
+        let no_events = i18n.tr("No events").to_owned();
+        ctx.label_left(
+            rect.x() + pad,
+            rows_top + 10.0,
+            &no_events,
+            t.typography.caption.size,
+            weight::NORMAL,
+            t.colors.dim_text,
+        );
+    } else {
+        for (i, item) in upcoming.iter().take(max_rows).enumerate() {
+            let row = Rect::from_xywh(
+                rect.x() + pad,
+                rows_top + i as f64 * (row_h + row_gap),
+                grid_w,
+                row_h,
+            );
+            paint_inner_surface(ctx, row, t.radius.small);
+            let color = if item.holiday {
+                t.colors.warning
+            } else {
+                t.colors.accent
+            };
+            panel_icon(
+                ctx,
+                IconName::Clock,
+                Rect::from_xywh(row.x() + 10.0, row.center().y - 8.0, 16.0, 16.0),
+                color,
+            );
+            let date_label = format!("{:02}.{:02}", view_month, item.day);
             ctx.label_left(
-                rect.x() + pad + 14.0,
-                ey,
-                i18n.tr(holiday.name),
+                row.x() + 34.0,
+                row.center().y,
+                &date_label,
                 t.typography.caption.size,
                 weight::MEDIUM,
-                t.colors.warning,
+                t.colors.text,
             );
-            ey += 17.0;
-        }
-
-        if day_events.is_empty() && day_holidays.is_empty() {
-            let no_events = i18n.tr("No events").to_owned();
-            ctx.label_left(
-                rect.x() + pad,
-                ey,
-                &no_events,
-                t.typography.caption.size,
-                weight::NORMAL,
-                t.colors.dim_text,
-            );
-        } else {
-            let max_events = if day_holidays.is_empty() { 2 } else { 1 };
-            for event in day_events.iter().take(max_events) {
-                if ey + 8.0 > list_bottom {
-                    break;
-                }
-                let time = match event.start_minute {
-                    Some(minute) if use_24h => format!("{:02}:{:02}", minute / 60, minute % 60),
-                    Some(minute) => {
-                        let suffix = if minute / 60 < 12 { "AM" } else { "PM" };
-                        let hour = match (minute / 60) % 12 {
-                            0 => 12,
-                            hour => hour,
-                        };
-                        format!("{hour}:{:02} {suffix}", minute % 60)
-                    }
+            let label = if item.holiday {
+                i18n.tr(&item.label).to_owned()
+            } else {
+                let time = match item.time {
+                    Some(minute) => format_calendar_time(minute, use_24h),
                     None => i18n.tr("All day").to_owned(),
                 };
-                let time_width = ctx.measure(&time, t.typography.caption.size, weight::MEDIUM);
-                ctx.label_left(
-                    rect.x() + pad,
-                    ey,
-                    &time,
-                    t.typography.caption.size,
-                    weight::MEDIUM,
-                    t.colors.accent,
-                );
-                ctx.label_left(
-                    rect.x() + pad + time_width.max(42.0) + 10.0,
-                    ey,
-                    &event.title,
-                    t.typography.caption.size,
-                    weight::NORMAL,
-                    t.colors.text,
-                );
-                ey += 17.0;
-                shown_events += 1;
-            }
-            let extra = day_events.len().saturating_sub(shown_events);
-            if extra > 0 {
-                ctx.label_left(
-                    rect.x() + pad,
-                    ey,
-                    &format!("+{extra}"),
-                    t.typography.caption.size,
-                    weight::NORMAL,
-                    t.colors.dim_text,
-                );
-            }
+                format!("{time} · {}", item.label)
+            };
+            let label_x = row.x() + 74.0;
+            let label_w = (row.right() - 10.0 - label_x).max(0.0);
+            let size = t.typography.caption.size - 1.0;
+            let label = ellipsize(&label, label_w, size, weight::NORMAL, ctx.text);
+            ctx.label_left(
+                label_x,
+                row.center().y,
+                &label,
+                size,
+                weight::NORMAL,
+                t.colors.text,
+            );
         }
     }
 
+    paint_inner_surface(ctx, open, t.radius.small);
     ctx.scene
-        .fill_rounded_rect(open, t.radius.small, t.colors.accent.scale_alpha(0.18));
-    ctx.scene
-        .stroke_rounded_rect(open, t.radius.small, 1.0, t.colors.accent);
+        .fill_rounded_rect(open, t.radius.small, t.colors.accent);
     let open_label = i18n.tr("Open calendar").to_owned();
     ctx.label_center(
         open.center().x,
@@ -3896,8 +4126,21 @@ pub fn paint_calendar_popup_with_events(
         &open_label,
         t.typography.caption.size,
         weight::BOLD,
-        t.colors.accent,
+        t.colors.accent_fg,
     );
+}
+
+fn format_calendar_time(minute: u32, use_24h: bool) -> String {
+    if use_24h {
+        format!("{:02}:{:02}", minute / 60, minute % 60)
+    } else {
+        let suffix = if minute / 60 < 12 { "AM" } else { "PM" };
+        let hour = match (minute / 60) % 12 {
+            0 => 12,
+            hour => hour,
+        };
+        format!("{hour}:{:02} {suffix}", minute % 60)
+    }
 }
 
 pub fn calendar_popup_hit(
@@ -4079,10 +4322,7 @@ pub fn paint_notification_center(
 ) {
     let t = ctx.theme;
     let l = notification_layout(rect, t, history.len());
-    ctx.scene
-        .fill_rounded_rect(rect, t.radius.large, t.colors.card_bg);
-    ctx.scene
-        .stroke_rounded_rect(rect, t.radius.large, 1.0, t.colors.border);
+    paint_popup_surface(ctx, rect, t.radius.large);
 
     let notifications_label = i18n.tr("Notifications").to_owned();
     ctx.label_left(
@@ -4567,10 +4807,7 @@ pub fn paint_task_preview(
         dw + 2.0 * pad,
         dh + 2.0 * pad + title_h,
     );
-    ctx.scene
-        .fill_rounded_rect(card, t.radius.medium, t.colors.card_bg);
-    ctx.scene
-        .stroke_rounded_rect(card, t.radius.medium, 1.0, t.colors.border);
+    paint_popup_surface(ctx, card, t.radius.medium);
     let image_rect = Rect::from_xywh(card.x() + pad, card.y() + pad, dw, dh);
     ctx.scene.image(image_rect, image);
     ctx.scene
@@ -4619,10 +4856,7 @@ pub fn paint_task_menu(
     hovered: Option<usize>,
 ) {
     let t = ctx.theme;
-    ctx.scene
-        .fill_rounded_rect(rect, t.radius.medium, t.colors.card_bg);
-    ctx.scene
-        .stroke_rounded_rect(rect, t.radius.medium, 1.0, t.colors.border);
+    paint_popup_surface(ctx, rect, t.radius.medium);
     let pad = 6.0;
     let inner = Rect::from_xywh(
         rect.x() + pad,
@@ -4823,10 +5057,7 @@ pub fn paint_screenshot_menu(
 ) {
     let t = *ctx.theme;
     let colors = t.colors;
-    ctx.scene
-        .fill_rounded_rect(pill, t.radius.large, colors.card_bg);
-    ctx.scene
-        .stroke_rounded_rect(pill, t.radius.large, 1.0, colors.border);
+    paint_popup_surface(ctx, pill, t.radius.large);
 
     // Nagłówek: ikona, tytuł i podpowiedź skrótu.
     let header_y = pill.y() + SHOT_CARD_PAD;
@@ -5021,10 +5252,7 @@ pub fn app_menu_item_at(rect: Rect, rows: &[AppMenuRow], p: Point) -> Option<usi
 /// Rysuje menu kontekstowe aplikacji.
 pub fn paint_app_menu(ctx: &mut PaintCtx, rect: Rect, rows: &[AppMenuRow], hovered: Option<usize>) {
     let t = ctx.theme;
-    ctx.scene
-        .fill_rounded_rect(rect, t.radius.medium, t.colors.card_bg);
-    ctx.scene
-        .stroke_rounded_rect(rect, t.radius.medium, 1.0, t.colors.border);
+    paint_popup_surface(ctx, rect, t.radius.medium);
     let mut y = rect.y() + 6.0;
     for (i, row) in rows.iter().enumerate() {
         let h = app_menu_row_h(row);
@@ -5704,6 +5932,10 @@ fn paint_task_button(
     } else {
         t.colors.text
     };
+    if group.active {
+        ctx.scene
+            .fill_rounded_rect(rect, t.radius.small, t.colors.accent.scale_alpha(0.10));
+    }
     if hovered {
         ctx.scene
             .fill_rounded_rect(rect, t.radius.small, libluna_widgets::hover_fill(&t));
@@ -5784,6 +6016,58 @@ fn paint_task_button(
     }
 }
 
+/// Tło paska: w motywach szkła półprzezroczyste, w klasycznych — kolor ciała okna.
+fn panel_bar_bg(t: &Theme) -> Color {
+    let glass = glass::enabled(t);
+    let base = t.panel.color.unwrap_or_else(|| {
+        if glass {
+            frosted_bg(t, t.colors.window_bg)
+        } else {
+            t.colors.window_bg
+        }
+    });
+    match t.panel.opacity {
+        Some(opacity) => base.with_alpha(base.a * opacity.clamp(0.0, 1.0)),
+        None => base,
+    }
+}
+
+/// Miękka poświata (składana z koncentrycznych półprzezroczystych kół — bez rozmycia).
+fn paint_soft_glow(ctx: &mut PaintCtx, center: Point, radius: f64, color: Color, strength: f32) {
+    // Wspólna, cache'owana poświata z libLuna (jeden obraz zamiast 12 kół na klatkę).
+    libluna_widgets::paint_soft_glow(ctx, center, radius, color, strength);
+}
+
+/// Powierzchnia popupu/menu w stylu szkła (cień + mrożone tło + jasna krawędź).
+fn paint_popup_surface(ctx: &mut PaintCtx, rect: Rect, radius: f64) {
+    let t = *ctx.theme;
+    if glass::enabled(&t) {
+        paint_panel_shadow(ctx, rect, radius);
+        ctx.scene
+            .fill_rounded_rect(rect, radius, frosted_bg(&t, t.colors.card_bg));
+        ctx.scene
+            .stroke_rounded_rect(rect, radius, 1.0, t.colors.border);
+        paint_panel_edge(ctx, rect, radius);
+    } else {
+        ctx.scene.fill_rounded_rect(rect, radius, t.colors.card_bg);
+        ctx.scene
+            .stroke_rounded_rect(rect, radius, 1.0, t.colors.border);
+    }
+}
+
+/// Miękka karta wewnątrz panelu (sekcje Quick Panelu, media, akcje sesji).
+fn paint_inner_surface(ctx: &mut PaintCtx, rect: Rect, radius: f64) {
+    let t = *ctx.theme;
+    let fill = if glass::enabled(&t) {
+        frosted_bg(&t, t.colors.view_bg)
+    } else {
+        t.colors.view_bg
+    };
+    ctx.scene.fill_rounded_rect(rect, radius, fill);
+    ctx.scene
+        .stroke_rounded_rect(rect, radius, 1.0, t.colors.border.scale_alpha(0.65));
+}
+
 /// Rysuje panel górny w zadanym prostokącie.
 pub fn paint_panel(panel: &PanelState, hover: &Hover, ctx: &mut PaintCtx, rect: Rect) {
     paint_panel_styled(panel, hover, ctx, rect, PanelLook::Luna);
@@ -5798,22 +6082,29 @@ pub fn paint_panel_styled(
     look: PanelLook,
 ) {
     let t = ctx.theme;
+    let glass = glass::enabled(t);
     // Styl z pliku `.theme` może nadpisać wygląd wybrany w Ustawieniach.
-    let rounded = t.panel.round.unwrap_or(matches!(look, PanelLook::Floating));
-    let bar_bg = t.panel.color.unwrap_or(t.colors.headerbar_bg);
-    let bar_bg = match t.panel.opacity {
-        Some(opacity) => bar_bg.with_alpha(bar_bg.a * opacity.clamp(0.0, 1.0)),
-        None => bar_bg,
-    };
+    let rounded = t
+        .panel
+        .round
+        .unwrap_or(matches!(look, PanelLook::Floating) || glass);
+    let bar_bg = panel_bar_bg(t);
     if rounded {
-        ctx.scene.fill_rounded_rect(
-            Rect::from_xywh(rect.x() + 2.0, rect.y() + 4.0, rect.width(), rect.height()),
-            t.radius.medium,
-            Color::rgba(0.0, 0.0, 0.0, 0.18),
-        );
+        if glass {
+            paint_panel_shadow(ctx, rect, t.radius.medium);
+        } else {
+            ctx.scene.fill_rounded_rect(
+                Rect::from_xywh(rect.x() + 2.0, rect.y() + 4.0, rect.width(), rect.height()),
+                t.radius.medium,
+                Color::rgba(0.0, 0.0, 0.0, 0.18),
+            );
+        }
         ctx.scene.fill_rounded_rect(rect, t.radius.medium, bar_bg);
         ctx.scene
             .stroke_rounded_rect(rect, t.radius.medium, 1.0, t.colors.border);
+        if glass {
+            paint_panel_edge(ctx, rect, t.radius.medium);
+        }
     } else {
         if t.panel.float == Some(true) {
             ctx.scene.fill_rounded_rect(
@@ -5823,14 +6114,17 @@ pub fn paint_panel_styled(
             );
         }
         ctx.scene.fill_rect(rect, bar_bg);
+        // Zunifikowany pasek: tylko delikatna linia odcinająca od dołu.
         ctx.scene.fill_rect(
             Rect::from_xywh(rect.x(), rect.bottom() - 1.0, rect.width(), 1.0),
-            t.colors.border,
+            t.colors.border.scale_alpha(if glass { 0.75 } else { 1.0 }),
         );
-        ctx.scene.fill_rect(
-            Rect::from_xywh(rect.x(), rect.y(), rect.width(), 1.0),
-            t.colors.border,
-        );
+        if glass {
+            ctx.scene.fill_rect(
+                Rect::from_xywh(rect.x(), rect.y(), rect.width(), 1.0),
+                Color::WHITE.with_alpha(0.10 * t.glass.clamp(0.0, 1.0)),
+            );
+        }
     }
     paint_panel_items(panel, hover, ctx, rect);
 }
@@ -5856,16 +6150,12 @@ fn paint_panel_items(panel: &PanelState, hover: &Hover, ctx: &mut PaintCtx, rect
     let body = t.typography.body.size;
 
     // ── Lewa grupa: sam burger (ikona Menu) + separator + tytuł okna ──
+    // Płaski przycisk jak IconButton w libLuna — tło tylko przy hover.
     let burger = burger_rect(rect, t);
-    ctx.scene.fill_rounded_rect(
-        burger,
-        t.radius.small,
-        if hover.is_hovered(burger) {
-            libluna_widgets::hover_fill(t)
-        } else {
-            t.colors.shade
-        },
-    );
+    if hover.is_hovered(burger) {
+        ctx.scene
+            .fill_rounded_rect(burger, t.radius.small, libluna_widgets::hover_fill(t));
+    }
     let isz = burger.width() * 0.64;
     panel_icon(
         ctx,
@@ -5906,10 +6196,15 @@ fn paint_panel_items(panel: &PanelState, hover: &Hover, ctx: &mut PaintCtx, rect
     }
 
     // ── Środek: zegar + data ──
-    if hover.is_hovered(clock_r) {
-        ctx.scene
-            .fill_rounded_rect(clock_r, t.radius.small, libluna_widgets::hover_fill(t));
-    }
+    let clock_bg = if hover.is_hovered(clock_r) {
+        libluna_widgets::hover_fill(t)
+    } else {
+        t.colors
+            .shade
+            .scale_alpha(if glass::enabled(t) { 0.75 } else { 0.5 })
+    };
+    ctx.scene
+        .fill_rounded_rect(clock_r, clock_r.height() / 2.0, clock_bg);
     let clock = format!("{}   ·   {}", panel.clock, panel.date);
     ctx.label_center(
         rect.center().x,
@@ -5953,37 +6248,49 @@ fn paint_panel_items(panel: &PanelState, hover: &Hover, ctx: &mut PaintCtx, rect
 
     // Kropki przestrzeni roboczych (spójne z `workspace_rects`).
     for (i, dot) in workspace_rects(rect, t, ctx.text, panel).iter().enumerate() {
-        if hover.is_hovered_within(*dot, 4.0) {
+        let active = i == panel.current_ws;
+        let hovered = hover.is_hovered_within(*dot, 4.0);
+        // Poświata akcentu: aktywna przestrzeń i ta pod kursorem są wyraźnie widoczne.
+        if active || hovered {
+            let center = Point::new(dot.center().x, dot.center().y);
+            let radius = if active { 13.0 } else { 11.0 };
+            for step in 0..3 {
+                let r = radius * (1.0 - step as f64 * 0.22);
+                let alpha = (if active { 0.16 } else { 0.12 }) * (1.0 - step as f32 * 0.28);
+                ctx.scene
+                    .fill_circle(center, r, t.colors.accent.with_alpha(alpha));
+            }
+        }
+        if hovered {
             let bubble =
                 Rect::from_xywh(dot.x() - 4.0, dot.center().y - 7.0, dot.width() + 8.0, 14.0);
             ctx.scene
                 .fill_rounded_rect(bubble, 7.0, libluna_widgets::hover_fill(t));
         }
-        let color = if i == panel.current_ws {
-            t.colors.accent
+        if active {
+            // Aktywna przestrzeń: dłuższa pigułka zamiast kropki.
+            let pill = Rect::from_xywh(dot.center().x - 7.0, dot.y(), 14.0, dot.height());
+            ctx.scene
+                .fill_rounded_rect(pill, pill.height() / 2.0, t.colors.accent);
         } else {
-            t.colors.dim_text
-        };
-        ctx.scene.fill_rounded_rect(*dot, dot.height() / 2.0, color);
+            ctx.scene
+                .fill_rounded_rect(*dot, dot.height() / 2.0, t.colors.dim_text);
+        }
     }
 
-    // Wskaźniki — bez pigułek; aktywne mają delikatny akcent, hover lekkie tło.
+    // Wskaźniki: aktywny ma pełny akcent (czytelny jak zaznaczenie w Ustawieniach).
     for (kind, r) in IndicatorKind::ALL.iter().zip(indicator_rects(rect, t)) {
         let active = panel.active_indicator == Some(*kind);
         let hovered = hover.is_hovered_within(r, 2.0);
-        if active || hovered {
-            ctx.scene.fill_rounded_rect(
-                r,
-                t.radius.small,
-                if active {
-                    t.colors.accent.scale_alpha(0.12)
-                } else {
-                    libluna_widgets::hover_fill(t)
-                },
-            );
+        if active {
+            ctx.scene
+                .fill_rounded_rect(r, t.radius.small, t.colors.accent);
+        } else if hovered {
+            ctx.scene
+                .fill_rounded_rect(r, t.radius.small, libluna_widgets::hover_fill(t));
         }
         let fg = if active {
-            t.colors.accent
+            t.colors.accent_fg
         } else {
             t.colors.text
         };
@@ -6497,13 +6804,14 @@ pub fn launcher_rects(
     }
     let chips_bottom = y + chip_h;
 
-    let footer = Rect::from_xywh(inner_x, area.bottom() - pad - 28.0, inner_w, 28.0);
+    // Bez dolnego pasa podpowiedzi — lista wyników zajmuje całą wysokość karty.
+    let footer = Rect::from_xywh(inner_x, area.bottom() - pad, inner_w, 0.0);
     let content_y = chips_bottom + 8.0;
     let content = Rect::from_xywh(
         inner_x,
         content_y,
         inner_w,
-        (footer.y() - 6.0 - content_y).max(0.0),
+        (area.bottom() - pad - content_y).max(0.0),
     );
 
     LauncherRects {
@@ -7066,6 +7374,27 @@ pub fn paint_launcher(
     let r = launcher_rects(area, &t, ctx.text, &chips, &i18n);
 
     Surface::card().paint(ctx, area);
+    if glass::enabled(&t) {
+        // Delikatne akcentowe "aurora" tło wewnątrz szklanej karty.
+        ctx.scene.push_clip_rounded(area, t.radius.large);
+        let glow = area.width().min(area.height()) * 0.62;
+        paint_soft_glow(
+            ctx,
+            Point::new(area.right() - glow * 0.45, area.y() + glow * 0.10),
+            glow,
+            t.colors.accent,
+            0.014,
+        );
+        paint_soft_glow(
+            ctx,
+            Point::new(area.x() + glow * 0.25, area.bottom() - glow * 0.08),
+            glow * 0.85,
+            t.colors.accent,
+            0.010,
+        );
+        ctx.scene.pop_clip();
+        paint_panel_edge(ctx, area, t.radius.large);
+    }
 
     paint_launcher_search(ctx, launcher, &r, hover, &i18n);
 
@@ -7078,31 +7407,34 @@ pub fn paint_launcher(
         let active = launcher.category == *category;
         let hovered = hover.is_hovered(*rect);
         let fill = if active {
-            t.colors.accent.scale_alpha(0.12)
+            t.colors.accent
         } else if hovered {
             libluna_widgets::hover_fill(&t)
         } else {
             t.colors.view_bg
         };
-        let border = if active {
-            t.colors.accent
-        } else {
-            t.colors.border
-        };
         let radius = rect.height() / 2.0;
         ctx.scene.fill_rounded_rect(*rect, radius, fill);
-        ctx.scene.stroke_rounded_rect(*rect, radius, 1.0, border);
-        let icon = Rect::from_xywh(rect.x() + 10.0, rect.center().y - 8.0, 16.0, 16.0);
-        panel_icon(
-            ctx,
-            category.icon(),
-            icon,
+        ctx.scene.stroke_rounded_rect(
+            *rect,
+            radius,
+            1.0,
             if active {
                 t.colors.accent
             } else {
-                t.colors.text
+                t.colors.border
             },
         );
+        if glass::enabled(&t) {
+            paint_panel_edge(ctx, *rect, radius);
+        }
+        let fg = if active {
+            t.colors.accent_fg
+        } else {
+            t.colors.text
+        };
+        let icon = Rect::from_xywh(rect.x() + 10.0, rect.center().y - 8.0, 16.0, 16.0);
+        panel_icon(ctx, category.icon(), icon, fg);
         let label = ellipsize(
             &category.label(&i18n),
             (rect.width() - 38.0).max(0.0),
@@ -7116,11 +7448,7 @@ pub fn paint_launcher(
             &label,
             cap,
             weight::MEDIUM,
-            if active {
-                t.colors.accent
-            } else {
-                t.colors.text
-            },
+            fg,
         );
     }
 
@@ -7174,8 +7502,6 @@ pub fn paint_launcher(
         }
     }
     ctx.scene.pop_clip();
-
-    paint_launcher_footer_spotlight(ctx, r.footer, &i18n);
 }
 
 fn paint_launcher_search(
@@ -7186,9 +7512,14 @@ fn paint_launcher_search(
     i18n: &LunaI18n,
 ) {
     let t = *ctx.theme;
-    let radius = 12.0;
+    let radius = 14.0;
     let focused = launcher.caret_visible || !launcher.search.is_empty();
-    Surface::view().bordered(false).paint(ctx, r.search);
+    let fill = if glass::enabled(&t) {
+        frosted_bg(&t, t.colors.card_bg)
+    } else {
+        t.colors.view_bg
+    };
+    ctx.scene.fill_rounded_rect(r.search, radius, fill);
     // Miękka akcentowa aureola fokusu.
     ctx.scene.stroke_rounded_rect(
         r.search,
@@ -7208,6 +7539,9 @@ fn paint_launcher_search(
             t.colors.border
         },
     );
+    if glass::enabled(&t) {
+        paint_panel_edge(ctx, r.search, radius);
+    }
 
     let icon = Rect::from_xywh(r.search.x() + 14.0, r.search.center().y - 9.0, 18.0, 18.0);
     panel_icon(
@@ -7530,66 +7864,6 @@ fn file_icon(name: &str) -> IconName {
         "zip" | "tar" | "gz" | "xz" | "7z" | "rar" => IconName::Archive,
         _ => IconName::Document,
     }
-}
-
-fn paint_launcher_footer_spotlight(ctx: &mut PaintCtx, footer: Rect, i18n: &LunaI18n) {
-    let t = *ctx.theme;
-    let cap = t.typography.caption.size;
-    ctx.scene.fill_rect(
-        Rect::from_xywh(footer.x(), footer.y(), footer.width().max(0.0), 1.0),
-        t.colors.border.scale_alpha(0.28),
-    );
-
-    let hints = [
-        ("↑ ↓", i18n.tr("Navigate").to_owned()),
-        ("↵", i18n.tr("Run").to_owned()),
-        ("Esc", i18n.tr("Close launcher").to_owned()),
-    ];
-    let mut x = footer.x() + 4.0;
-    for (key, label) in hints {
-        let key_width = ctx.measure(key, cap, weight::MEDIUM) + 16.0;
-        let key_rect = Rect::from_xywh(x, footer.center().y - 9.0, key_width, 18.0);
-        ctx.scene.fill_rounded_rect(key_rect, 5.0, t.colors.shade);
-        ctx.scene
-            .stroke_rounded_rect(key_rect, 5.0, 1.0, t.colors.border.scale_alpha(0.5));
-        ctx.label_center(
-            key_rect.center().x,
-            key_rect.center().y,
-            key,
-            cap,
-            weight::NORMAL,
-            t.colors.dim_text,
-        );
-        x = key_rect.right() + 6.0;
-        let label_width = ctx.measure(&label, cap, weight::NORMAL);
-        ctx.label_left(
-            x,
-            footer.center().y,
-            &label,
-            cap,
-            weight::NORMAL,
-            t.colors.dim_text,
-        );
-        x += label_width + 14.0;
-    }
-
-    let version = format!("Luna {}", libluna_core::VERSION);
-    let version_width = ctx.measure(&version, cap, weight::NORMAL);
-    let version_right = footer.right() - 4.0;
-    // Mała akcentowa kropka-księżyc przed wersją.
-    ctx.scene.fill_circle(
-        Point::new(version_right - version_width - 9.0, footer.center().y),
-        2.5,
-        t.colors.accent.scale_alpha(0.8),
-    );
-    ctx.label_right(
-        version_right,
-        footer.center().y,
-        &version,
-        cap,
-        weight::NORMAL,
-        t.colors.dim_text,
-    );
 }
 
 /// Legacy grid/list/carousel painter, kept for the headless docs previews.
@@ -8628,15 +8902,15 @@ mod tests {
 
     #[test]
     fn panel_icons_stay_monochrome_in_both_themes() {
-        // Ikony paska (w tym przycisk Quick Panelu) nie mogą zależeć od pastelowych
-        // ilustracji ani zewnętrznego zestawu PNG — w jasnym motywie ginęły na tle.
+        // Ikony paska nie mogą zależeć od pastelowych ilustracji ani
+        // zewnętrznego zestawu PNG — w jasnym motywie ginęły na tle.
         let text = TextEngine::none();
         let count = |theme: &Theme| {
             let mut scene = Scene::new();
             let mut ctx = PaintCtx::new(&mut scene, theme, &text);
             panel_icon(
                 &mut ctx,
-                IconName::Sliders,
+                IconName::Wifi,
                 Rect::from_xywh(0.0, 0.0, PANEL_ICON, PANEL_ICON),
                 theme.colors.text,
             );
@@ -8644,7 +8918,7 @@ mod tests {
         };
         let light = count(&Theme::light());
         let dark = count(&Theme::dark());
-        assert!(light > 0, "ikona Quick Panelu musi coś rysować");
+        assert!(light > 0, "ikona panelu musi coś rysować");
         assert_eq!(
             light, dark,
             "ten sam wektor w obu motywach (kolor bierze się z motywu)"
@@ -8654,14 +8928,7 @@ mod tests {
     #[test]
     fn quick_panel_hit_tests_match_layout() {
         let theme = Theme::light();
-        let text = TextEngine::system();
         let bar = Rect::from_xywh(0.0, 0.0, 1280.0, THICKNESS);
-        let st = PanelState::sample();
-        let btn = quick_button_rect(bar, &theme, &text, &st);
-        assert!(
-            bar.contains(btn.center()),
-            "przycisk Quick musi być w pasku"
-        );
         let panel = quick_panel_rect(bar, &theme);
         assert!(panel.y() >= bar.bottom());
         assert!(panel.right() <= bar.right());
@@ -8702,6 +8969,10 @@ mod tests {
             Some(QuickHit::Brightness(v)) => assert!((73..=77).contains(&v), "{v}"),
             other => panic!("oczekiwano Brightness, jest {other:?}"),
         }
+        assert_eq!(
+            quick_hit(panel, &theme, l.output.center()),
+            Some(QuickHit::Output)
+        );
         assert_eq!(
             quick_hit(panel, &theme, l.media_buttons[0].center()),
             Some(QuickHit::MediaPrevious)
@@ -8752,8 +9023,15 @@ mod tests {
         let section = QUICK_H + THICKNESS + 28.0;
         let size = Size::new(width, section * 2.0);
         let mut scene = Scene::new();
-        let state = PanelState::sample();
-        for (i, theme) in [Theme::light(), Theme::dark()].into_iter().enumerate() {
+        let mut state = PanelState::sample();
+        state.active_indicator = Some(IndicatorKind::User);
+        let style = std::env::var("LUNA_PREVIEW_STYLE").ok();
+        for (i, mut theme) in [Theme::light(), Theme::dark()].into_iter().enumerate() {
+            if let Some(id) = style.as_deref().filter(|id| !id.is_empty()) {
+                if let Some(patch) = libluna_core::theme_file::load(id) {
+                    patch.apply(&mut theme);
+                }
+            }
             let top = i as f64 * section;
             scene.fill_rect(
                 Rect::from_xywh(0.0, top, width, section),
@@ -8790,24 +9068,27 @@ mod tests {
                     title: "Nazwa utworu",
                     artist: "Wykonawca",
                     playing: true,
+                    position_secs: 84,
+                    duration_secs: 236,
                 }),
             };
             let qrect = Rect::from_xywh(q.x(), bar.bottom() + 12.0, q.width(), q.height());
             // Podgląd pokazuje hover na kafelku Wi-Fi (spójny z resztą motywu).
             let mut hover = Hover::new();
             hover.set_position(quick_layout(qrect, &theme).tiles[0].center());
-            let i18n = crate::i18n::new("en");
+            let i18n = crate::i18n::new("pl");
             paint_quick_panel(&mut ctx, qrect, &data, &hover, &i18n);
         }
         let phys = Size::new(size.width * scale, size.height * scale);
         let mut renderer = SoftwareRenderer::new(phys.width as u32, phys.height as u32);
         renderer.draw(&scene, scale, Theme::light().colors.window_bg);
         let png = renderer.encode_png().expect("PNG");
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../docs/images/quick-panel.png"
+        let suffix = std::env::var("LUNA_PREVIEW_SUFFIX").unwrap_or_default();
+        let path = format!(
+            "{}/../docs/images/quick-panel{suffix}.png",
+            env!("CARGO_MANIFEST_DIR")
         );
-        std::fs::write(path, png).expect("zapis PNG");
+        std::fs::write(&path, png).expect("zapis PNG");
         println!("saved {path}");
     }
 
@@ -9024,13 +9305,67 @@ mod tests {
         assert_eq!(r.switcher, Rect::ZERO);
         assert!(r.power.iter().all(|rect| *rect == Rect::ZERO));
         assert!(r.views.iter().all(|rect| *rect == Rect::ZERO));
-        // Pole wyszukiwania jest najwyżej, treść pod chipami, stopka na dole.
+        // Pole wyszukiwania jest najwyżej, treść pod chipami; bez stopki podpowiedzi.
         assert!(r.search.y() < r.categories[1].1.y());
         assert!(r.content.y() > r.search.bottom());
-        assert!(r.footer.bottom() <= area.bottom());
+        assert_eq!(r.footer.height(), 0.0);
+        assert!(r.content.bottom() >= area.bottom() - 20.0);
         assert!(
             launcher_sidebar_at(area, &theme, &text, &chips, r.search.center(), &i18n).is_none()
         );
+    }
+
+    #[test]
+    fn launcher_follows_panel_edge() {
+        let size = Size::new(1600.0, 900.0);
+        for position in [
+            PanelPosition::Top,
+            PanelPosition::Bottom,
+            PanelPosition::Left,
+            PanelPosition::Right,
+        ] {
+            let content = content_rect(size, THICKNESS, position);
+            let l = launcher_rect_for(content, position);
+            assert!(
+                content.contains(l.center()),
+                "launcher poza obszarem roboczym dla {position:?}"
+            );
+            // Karta trzyma się krawędzi, przy której stoi panel.
+            match position {
+                PanelPosition::Top => assert!(l.y() - content.y() < 40.0),
+                PanelPosition::Bottom => assert!(content.bottom() - l.bottom() < 40.0),
+                PanelPosition::Left => assert!(l.x() - content.x() < 40.0),
+                PanelPosition::Right => assert!(content.right() - l.right() < 40.0),
+            }
+            // I jest wyśrodkowana wzdłuż tej krawędzi.
+            match position {
+                PanelPosition::Top | PanelPosition::Bottom => {
+                    assert!((l.center().x - content.center().x).abs() < 1.0)
+                }
+                PanelPosition::Left | PanelPosition::Right => {
+                    assert!((l.center().y - content.center().y).abs() < 1.0)
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quick_panel_trigger_is_the_user_avatar_only() {
+        let theme = Theme::dark();
+        let text = TextEngine::system();
+        let bar = Rect::from_xywh(0.0, 0.0, 1280.0, THICKNESS);
+        let state = PanelState::sample();
+        let avatar = indicator_rect(bar, &theme, IndicatorKind::User);
+        assert_eq!(
+            popup_trigger_rect(ActivePopup::Quick, bar, &theme, &text, &state),
+            Some(avatar)
+        );
+        // Klik w ikonę suwaków z lewej strony już nie otwiera Quick Panelu.
+        let dots = workspace_rects(bar, &theme, &text, &state);
+        if let Some(dot) = dots.first() {
+            let left_of_dots = Point::new(dot.x() - 24.0, bar.center().y);
+            assert_eq!(indicator_at(bar, &theme, left_of_dots), None);
+        }
     }
 
     #[test]
@@ -9461,6 +9796,26 @@ mod tests {
         assert!(
             scene.len() > 20,
             "kalendarz z planem dnia powinien coś narysować"
+        );
+    }
+
+    #[test]
+    fn calendar_upcoming_lists_holidays_from_today() {
+        let december: Vec<Holiday> = holidays::year_holidays("PL", 2026)
+            .into_iter()
+            .filter(|holiday| holiday.date.month == 12)
+            .collect();
+        let upcoming = calendar_upcoming(&december, 2026, 12, 2026, 12, 21, &[]);
+        assert_eq!(
+            upcoming.iter().map(|item| item.day).collect::<Vec<_>>(),
+            vec![25, 26]
+        );
+        assert!(upcoming.iter().all(|item| item.holiday));
+        let i18n = crate::i18n::new("pl");
+        assert_eq!(i18n.tr(&upcoming[0].label), "Boże Narodzenie");
+        assert_eq!(
+            i18n.tr(&upcoming[1].label),
+            "Drugi dzień świąt Bożego Narodzenia"
         );
     }
 
@@ -9983,6 +10338,38 @@ pub fn content_rect(size: Size, thickness: f64, position: PanelPosition) -> Rect
     }
 }
 
+/// Prostokąt launchera zależny od położenia panelu.
+///
+/// Launcher otwiera się przy tej samej krawędzi co panel i jest wyśrodkowany
+/// wzdłuż niej: nad dolnym panelem, pod górnym, obok lewego/prawego.
+pub fn launcher_rect_for(content: Rect, position: PanelPosition) -> Rect {
+    let gap = 20.0;
+    let margin = 16.0;
+    let max_w = (content.width() - 2.0 * margin).max(1.0);
+    let max_h = (content.height() - 2.0 * margin).max(1.0);
+    let lw = LAUNCHER_W.min(max_w);
+    let lh = LAUNCHER_H.min(max_h);
+    let (x, y) = match position {
+        PanelPosition::Top => (
+            content.x() + (content.width() - lw) / 2.0,
+            content.y() + gap,
+        ),
+        PanelPosition::Bottom => (
+            content.x() + (content.width() - lw) / 2.0,
+            content.bottom() - lh - gap,
+        ),
+        PanelPosition::Left => (
+            content.x() + gap,
+            content.y() + (content.height() - lh) / 2.0,
+        ),
+        PanelPosition::Right => (
+            content.right() - lw - gap,
+            content.y() + (content.height() - lh) / 2.0,
+        ),
+    };
+    Rect::from_xywh(x, y, lw, lh)
+}
+
 // ── Geometria pionowego paska ────────────────────────────────────────────────
 
 /// Burger na górze pionowego paska.
@@ -10150,21 +10537,28 @@ pub fn paint_panel_vertical(
     look: PanelLook,
 ) {
     let t = ctx.theme;
-    let rounded = t.panel.round.unwrap_or(matches!(look, PanelLook::Floating));
-    let bar_bg = t.panel.color.unwrap_or(t.colors.headerbar_bg);
-    let bar_bg = match t.panel.opacity {
-        Some(opacity) => bar_bg.with_alpha(bar_bg.a * opacity.clamp(0.0, 1.0)),
-        None => bar_bg,
-    };
+    let glass = glass::enabled(t);
+    let rounded = t
+        .panel
+        .round
+        .unwrap_or(matches!(look, PanelLook::Floating) || glass);
+    let bar_bg = panel_bar_bg(t);
     if rounded {
-        ctx.scene.fill_rounded_rect(
-            Rect::from_xywh(rect.x() + 3.0, rect.y() + 3.0, rect.width(), rect.height()),
-            t.radius.medium,
-            Color::rgba(0.0, 0.0, 0.0, 0.18),
-        );
+        if glass {
+            paint_panel_shadow(ctx, rect, t.radius.medium);
+        } else {
+            ctx.scene.fill_rounded_rect(
+                Rect::from_xywh(rect.x() + 3.0, rect.y() + 3.0, rect.width(), rect.height()),
+                t.radius.medium,
+                Color::rgba(0.0, 0.0, 0.0, 0.18),
+            );
+        }
         ctx.scene.fill_rounded_rect(rect, t.radius.medium, bar_bg);
         ctx.scene
             .stroke_rounded_rect(rect, t.radius.medium, 1.0, t.colors.border);
+        if glass {
+            paint_panel_edge(ctx, rect, t.radius.medium);
+        }
     } else {
         if t.panel.float == Some(true) {
             ctx.scene.fill_rounded_rect(
@@ -10176,21 +10570,28 @@ pub fn paint_panel_vertical(
         ctx.scene.fill_rect(rect, bar_bg);
         let left = Rect::from_xywh(rect.x(), rect.y(), 1.0, rect.height());
         let right = Rect::from_xywh(rect.right() - 1.0, rect.y(), 1.0, rect.height());
-        ctx.scene.fill_rect(left, t.colors.border);
-        ctx.scene.fill_rect(right, t.colors.border);
+        ctx.scene.fill_rect(
+            left,
+            t.colors.border.scale_alpha(if glass { 0.75 } else { 1.0 }),
+        );
+        ctx.scene.fill_rect(
+            right,
+            t.colors.border.scale_alpha(if glass { 0.75 } else { 1.0 }),
+        );
+        if glass {
+            ctx.scene.fill_rect(
+                Rect::from_xywh(rect.x(), rect.y(), 1.0, rect.height()),
+                Color::WHITE.with_alpha(0.08 * t.glass.clamp(0.0, 1.0)),
+            );
+        }
     }
 
-    // Burger.
+    // Burger — płaski, tło tylko przy hover.
     let burger = burger_rect_v(rect, t);
-    ctx.scene.fill_rounded_rect(
-        burger,
-        t.radius.small,
-        if hover.is_hovered(burger) {
-            libluna_widgets::hover_fill(t)
-        } else {
-            t.colors.shade
-        },
-    );
+    if hover.is_hovered(burger) {
+        ctx.scene
+            .fill_rounded_rect(burger, t.radius.small, libluna_widgets::hover_fill(t));
+    }
     let isz = burger.width() * 0.64;
     panel_icon(
         ctx,
@@ -10206,10 +10607,13 @@ pub fn paint_panel_vertical(
 
     // Zegar (sama godzina).
     let clock_r = clock_rect_v(rect, t, ctx.text, panel);
-    if hover.is_hovered(clock_r) {
-        ctx.scene
-            .fill_rounded_rect(clock_r, t.radius.small, libluna_widgets::hover_fill(t));
-    }
+    let clock_bg = if hover.is_hovered(clock_r) {
+        libluna_widgets::hover_fill(t)
+    } else {
+        t.colors.shade.scale_alpha(if glass { 0.75 } else { 0.5 })
+    };
+    ctx.scene
+        .fill_rounded_rect(clock_r, clock_r.height() / 2.0, clock_bg);
     ctx.label_center(
         clock_r.center().x,
         clock_r.center().y,
@@ -10271,7 +10675,19 @@ pub fn paint_panel_vertical(
 
     // Kropki przestrzeni.
     for (i, dot) in workspace_rects_v(rect, t, panel).iter().enumerate() {
-        if hover.is_hovered_within(*dot, 4.0) {
+        let active = i == panel.current_ws;
+        let hovered = hover.is_hovered_within(*dot, 4.0);
+        if active || hovered {
+            let center = Point::new(dot.center().x, dot.center().y);
+            let radius = (dot.width().max(dot.height()) * 0.5) * if active { 2.1 } else { 1.8 };
+            for step in 0..3 {
+                let r = radius * (1.0 - step as f64 * 0.22);
+                let alpha = (if active { 0.16 } else { 0.12 }) * (1.0 - step as f32 * 0.28);
+                ctx.scene
+                    .fill_circle(center, r, t.colors.accent.with_alpha(alpha));
+            }
+        }
+        if hovered {
             let bubble = Rect::from_xywh(
                 dot.x() - 4.0,
                 dot.y() - 4.0,
@@ -10281,7 +10697,7 @@ pub fn paint_panel_vertical(
             ctx.scene
                 .fill_rounded_rect(bubble, 7.0, libluna_widgets::hover_fill(t));
         }
-        let color = if i == panel.current_ws {
+        let color = if active {
             t.colors.accent
         } else {
             t.colors.dim_text
@@ -10621,7 +11037,7 @@ pub fn calendar_popup_rect_at(
 ) -> Rect {
     if position.is_vertical() {
         let anchor = clock_rect_v(bar, theme, text, state);
-        place_popup(bar, position, anchor, 320.0, 424.0, 6.0)
+        place_popup(bar, position, anchor, CALENDAR_W, CALENDAR_H, 6.0)
     } else {
         flip_for_bottom(calendar_popup_rect(bar, theme), bar, position)
     }

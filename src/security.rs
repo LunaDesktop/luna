@@ -354,6 +354,15 @@ pub fn load_snapshot() -> Snapshot {
 
 /// Zapisuje decyzję dla modala/CLI. Daemon odczyta ją i zaktualizuje politykę.
 pub fn decide(prompt_id: &str, allow: bool) -> io::Result<()> {
+    decide_with_remember(prompt_id, allow, true)
+}
+
+/// Zapisuje decyzję z jawnym znacznikiem „zapamiętaj dla tej aplikacji”.
+///
+/// `remember = false` oznacza zgodę/odmowę tylko na bieżącą aktywność — daemon
+/// zastosuje ją w pamięci, ale nie zapisze do `security.conf`, więc po zamknięciu
+/// aplikacji (albo restarcie daemona) znów pojawi się prośba.
+pub fn decide_with_remember(prompt_id: &str, allow: bool, remember: bool) -> io::Result<()> {
     let path =
         decision_path().ok_or_else(|| io::Error::other("brak katalogu runtime luna-security"))?;
     let mut text = std::fs::read_to_string(&path).unwrap_or_default();
@@ -361,9 +370,10 @@ pub fn decide(prompt_id: &str, allow: bool) -> io::Result<()> {
         text.push('\n');
     }
     text.push_str(&format!(
-        "{}\t{}\t1\n",
+        "{}\t{}\t{}\n",
         clean(prompt_id),
-        if allow { "allow" } else { "deny" }
+        if allow { "allow" } else { "deny" },
+        u8::from(remember)
     ));
     save_atomic_private(&path, &text)
 }
@@ -508,6 +518,22 @@ impl Policy {
     pub fn clear(&mut self, app: &str) {
         self.allow.remove(app);
         self.deny.remove(app);
+    }
+
+    /// Usuwa pojedynczą decyzję z pamięci (np. wygasłą zgodę „tylko teraz”).
+    pub fn clear_cap(&mut self, app: &str, cap: Capability) {
+        if let Some(caps) = self.allow.get_mut(app) {
+            caps.remove(&cap);
+        }
+        if self.allow.get(app).is_some_and(BTreeSet::is_empty) {
+            self.allow.remove(app);
+        }
+        if let Some(caps) = self.deny.get_mut(app) {
+            caps.remove(&cap);
+        }
+        if self.deny.get(app).is_some_and(BTreeSet::is_empty) {
+            self.deny.remove(app);
+        }
     }
 
     /// Czy tryb „freeze on ask” jest włączony.
@@ -1285,6 +1311,20 @@ mod tests {
         assert!(p.allows("firefox", Capability::Network));
         assert!(p.entries().len() == 1);
         assert!(!p.denies("x", Capability::Microphone));
+    }
+
+    #[test]
+    fn clearing_a_capability_keeps_other_decisions() {
+        let mut p = Policy::default();
+        p.set_allow("firefox", Capability::Network);
+        p.set_allow("firefox", Capability::Microphone);
+        p.set_deny("steam", Capability::Camera);
+        p.clear_cap("firefox", Capability::Network);
+        assert!(!p.allows("firefox", Capability::Network));
+        assert!(p.allows("firefox", Capability::Microphone));
+        assert!(p.denies("steam", Capability::Camera));
+        p.clear_cap("steam", Capability::Camera);
+        assert!(!p.denies("steam", Capability::Camera));
     }
 
     #[test]

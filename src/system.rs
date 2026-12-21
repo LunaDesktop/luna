@@ -262,13 +262,14 @@ fn state_path(name: &str) -> Option<PathBuf> {
     Some(dir.join("luna").join(name))
 }
 
-/// Siła night lightu (0–100) zapisana przez powłokę.
+/// Siła night lightu (0–100) zapisana przez powłokę; gdy plik stanu jeszcze nie
+/// istnieje, bierzemy wartość zapisaną w Ustawieniach (`displays.conf`).
 pub fn night_light_percent() -> u8 {
     state_path("night-light")
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| s.trim().parse::<u8>().ok())
         .map(|v| v.min(100))
-        .unwrap_or(0)
+        .unwrap_or_else(|| libluna_core::DisplaySettings::load().night_light)
 }
 
 /// Zapisuje siłę night lightu (stosuje ją kompozytor przez gniazdo sterowania).

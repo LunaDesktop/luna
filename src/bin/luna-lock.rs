@@ -46,6 +46,10 @@ struct Lock {
     language: String,
     /// Wynik weryfikacji z wątku tła; `None`, gdy nic nie trwa.
     pending: Option<mpsc::Receiver<luna::polkit::AuthOutcome>>,
+    /// Czy konto ma zarejestrowany klucz USB (pokazujemy podpowiedź).
+    has_usb_keys: bool,
+    /// Kiedy następnym razem sprawdzić nośniki USB.
+    usb_next: std::time::Instant,
 }
 
 impl Lock {
@@ -63,6 +67,7 @@ impl Lock {
         let placeholder = i18n.borrow().tr("Password").to_owned();
         let mut entry = PasswordEntry::new(placeholder);
         entry.set_focused(true);
+        let has_usb_keys = luna::usb_key::has_keys_for(&user);
         Self {
             i18n,
             entry,
@@ -70,7 +75,20 @@ impl Lock {
             user,
             language,
             pending: None,
+            has_usb_keys,
+            usb_next: std::time::Instant::now(),
         }
+    }
+
+    /// Sprawdza nośniki USB najwyżej raz na ~0,9 s.
+    fn usb_check_due(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        if now < self.usb_next {
+            return false;
+        }
+        self.usb_next = now + Duration::from_millis(900);
+        self.has_usb_keys = luna::usb_key::has_keys_for(&self.user);
+        true
     }
 
     /// Instancja tłumaczeń ekranu blokady.
@@ -258,6 +276,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                 lock.error = Some(message);
             }
             None => {}
+        }
+        // Klucz USB odblokowuje sesję bez hasła (sprawdzane raz na sekundę).
+        if lock.usb_check_due() && luna::usb_key::find_matching_key(&lock.user).is_some() {
+            lock.entry.clear();
+            lock.error = None;
+            frame.close();
         }
         paint(
             &lock,
@@ -566,6 +590,17 @@ fn paint(
             lay.card.center().x,
             lay.unlock.bottom() + 20.0,
             &press,
+            theme.typography.caption.size,
+            weight::NORMAL,
+            theme.colors.dim_text,
+        );
+    }
+    if lock.has_usb_keys {
+        let hint = lock.tr("Insert your USB key to unlock");
+        ctx.label_center(
+            lay.card.center().x,
+            lay.card.bottom() - 16.0,
+            &hint,
             theme.typography.caption.size,
             weight::NORMAL,
             theme.colors.dim_text,

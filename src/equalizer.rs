@@ -23,7 +23,9 @@ use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-pub use libluna_core::equalizer::{Equalizer, Preset, BANDS, BAND_LABELS, MAX_GAIN_DB};
+pub use libluna_core::equalizer::{
+    CustomPreset, Equalizer, Preset, BANDS, BAND_LABELS, MAX_GAIN_DB,
+};
 
 pub use libluna_core::equalizer::CHAIN_FILE;
 /// Nazwa węzła wirtualnego wyjścia korektora.

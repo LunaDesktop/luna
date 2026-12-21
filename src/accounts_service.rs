@@ -129,6 +129,15 @@ fn run(program: &str, args: &[&str], input: Option<&str>) -> Result<(), String> 
     Err(format!("{program}: {detail}"))
 }
 
+/// Zmienia pełną nazwę (GECOS) istniejącego konta (`usermod -c`).
+pub fn set_full_name(login: &str, full_name: &str) -> Result<(), String> {
+    validate_login(login)?;
+    validate_full_name(full_name)?;
+    let name = full_name.trim();
+    let usermod = trusted_program("usermod")?;
+    run(&usermod, &["-c", name, "--", login], None)
+}
+
 /// Ustawia hasło istniejącego konta (`chpasswd`, hasło przez stdin).
 pub fn set_password(login: &str, password: &str) -> Result<(), String> {
     validate_login(login)?;
@@ -196,7 +205,17 @@ pub fn helper_main(args: &[String]) -> Result<(), String> {
             let full_name = args.get(2..).map(|rest| rest.join(" ")).unwrap_or_default();
             add_user(login, &full_name, &password)
         }
-        _ => Err("użycie: luna-accounts add <login> <nazwa> | set-password <login>".to_owned()),
+        "set-name" => {
+            let login = args
+                .get(1)
+                .ok_or_else(|| "użycie: luna-accounts set-name <login> <nazwa>".to_owned())?;
+            let full_name = args.get(2..).map(|rest| rest.join(" ")).unwrap_or_default();
+            set_full_name(login, &full_name)
+        }
+        _ => Err(
+            "użycie: luna-accounts add <login> <nazwa> | set-password <login> | set-name <login> <nazwa>"
+                .to_owned(),
+        ),
     }
 }
 
@@ -241,6 +260,12 @@ mod tests {
         assert!(validate_password("").is_err());
         assert!(validate_password("a\nb").is_err());
         assert!(validate_password(&"x".repeat(MAX_PASSWORD + 1)).is_err());
+    }
+
+    #[test]
+    fn full_name_change_validates_before_calling_programs() {
+        assert!(set_full_name("Ala", "Ala Kowalska").is_err());
+        assert!(set_full_name("ala", "Ala\nroot").is_err());
     }
 
     #[test]
