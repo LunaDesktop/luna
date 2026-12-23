@@ -43,6 +43,9 @@ pub struct Incoming {
     /// Powłoka używa go po kliknięciu toasta: aktywuje istniejące okno aplikacji
     /// albo uruchamia ją, jeśli nie działa.
     pub desktop_entry: Option<String>,
+    /// Rozszerzenie Luny (`luna-page`): strona, którą aplikacja ma otworzyć
+    /// po kliknięciu (np. `updates` dla powiadomienia Luna Store).
+    pub luna_page: Option<String>,
 }
 
 impl Incoming {
@@ -196,6 +199,7 @@ impl Server {
             .then(|| app_icon.trim().to_owned())
             .or_else(|| hint_string(&hints, "image-path"));
         let desktop_entry = hint_string(&hints, "desktop-entry");
+        let luna_page = hint_string(&hints, "luna-page");
         let id = {
             let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
@@ -210,6 +214,7 @@ impl Server {
                 critical,
                 icon,
                 desktop_entry,
+                luna_page,
             });
             id
         };

@@ -77,7 +77,7 @@ dependencies = [
  "futures-lite",
  "parking",
  "polling",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "slab",
  "windows-sys 0.101.0",
 ]
@@ -108,7 +108,7 @@ dependencies = [
  "cfg-if",
  "event-listener",
  "futures-lite",
- "rustix 1.1.6",
+ "rustix 1.1.7",
 ]
 
 [[package]]
@@ -134,7 +134,7 @@ dependencies = [
  "cfg-if",
  "futures-core",
  "futures-io",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "signal-hook-registry",
  "slab",
  "windows-sys 0.101.0",
@@ -760,17 +760,17 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 [[package]]
 name = "libluna-core"
 version = "0.5.0"
-source = "git+https://github.com/LunaDesktop/libLuna.git#c5e89076c7772e387384c7ff0a08b3b9ad934e10"
+source = "git+https://github.com/LunaDesktop/libLuna.git#a69fe0dd587105f3beeed49fc7bd50531e2ec5a4"
 
 [[package]]
 name = "libluna-i18n"
 version = "0.5.0"
-source = "git+https://github.com/LunaDesktop/libLuna.git#c5e89076c7772e387384c7ff0a08b3b9ad934e10"
+source = "git+https://github.com/LunaDesktop/libLuna.git#a69fe0dd587105f3beeed49fc7bd50531e2ec5a4"
 
 [[package]]
 name = "libluna-platform"
 version = "0.5.0"
-source = "git+https://github.com/LunaDesktop/libLuna.git#c5e89076c7772e387384c7ff0a08b3b9ad934e10"
+source = "git+https://github.com/LunaDesktop/libLuna.git#a69fe0dd587105f3beeed49fc7bd50531e2ec5a4"
 dependencies = [
  "calloop",
  "libc",
@@ -783,7 +783,7 @@ dependencies = [
 [[package]]
 name = "libluna-render"
 version = "0.5.0"
-source = "git+https://github.com/LunaDesktop/libLuna.git#c5e89076c7772e387384c7ff0a08b3b9ad934e10"
+source = "git+https://github.com/LunaDesktop/libLuna.git#a69fe0dd587105f3beeed49fc7bd50531e2ec5a4"
 dependencies = [
  "fontdue",
  "libluna-core",
@@ -795,7 +795,7 @@ dependencies = [
 [[package]]
 name = "libluna-services"
 version = "0.5.0"
-source = "git+https://github.com/LunaDesktop/libLuna.git#c5e89076c7772e387384c7ff0a08b3b9ad934e10"
+source = "git+https://github.com/LunaDesktop/libLuna.git#a69fe0dd587105f3beeed49fc7bd50531e2ec5a4"
 dependencies = [
  "libluna-core",
 ]
@@ -803,7 +803,7 @@ dependencies = [
 [[package]]
 name = "libluna-widgets"
 version = "0.5.0"
-source = "git+https://github.com/LunaDesktop/libLuna.git#c5e89076c7772e387384c7ff0a08b3b9ad934e10"
+source = "git+https://github.com/LunaDesktop/libLuna.git#a69fe0dd587105f3beeed49fc7bd50531e2ec5a4"
 dependencies = [
  "libluna-core",
  "libluna-render",
@@ -863,7 +863,7 @@ dependencies = [
 [[package]]
 name = "luna-i18n"
 version = "0.5.0"
-source = "git+https://github.com/LunaDesktop/luna-i18n.git#cede3db7b3f3ac62cfafd0b641dbe2918a9d68d6"
+source = "git+https://github.com/LunaDesktop/luna-i18n.git#1c9bd9e2d31823488b4b0a86aaaef0bb4799dcf0"
 dependencies = [
  "libluna-i18n",
 ]
@@ -871,7 +871,7 @@ dependencies = [
 [[package]]
 name = "luna-region"
 version = "0.5.0"
-source = "git+https://github.com/LunaDesktop/luna-region.git#8a701d50591877a1e706208d96e0407f6471b21c"
+source = "git+https://github.com/LunaDesktop/luna-region.git#1ccb0ac81b33fef3636109fda30c46754352218e"
 dependencies = [
  "libluna-core",
  "luna-i18n",
@@ -880,7 +880,7 @@ dependencies = [
 [[package]]
 name = "luna-text"
 version = "0.5.0"
-source = "git+https://github.com/LunaDesktop/libLuna.git#c5e89076c7772e387384c7ff0a08b3b9ad934e10"
+source = "git+https://github.com/LunaDesktop/libLuna.git#a69fe0dd587105f3beeed49fc7bd50531e2ec5a4"
 dependencies = [
  "harfrust",
  "read-fonts",
@@ -1036,7 +1036,7 @@ dependencies = [
  "concurrent-queue",
  "hermit-abi",
  "pin-project-lite",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "windows-sys 0.101.0",
 ]
 
@@ -1169,15 +1169,15 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.6"
+version = "1.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+checksum = "78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51"
 dependencies = [
  "bitflags 2.13.2",
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1409,7 +1409,7 @@ dependencies = [
  "fastrand",
  "getrandom 0.4.4",
  "once_cell",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "windows-sys 0.61.2",
 ]
 
@@ -1603,9 +1603,9 @@ dependencies = [
 
 [[package]]
 name = "uuid"
-version = "1.29.3"
+version = "1.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
+checksum = "22fba122fa19a06b197404c06a270ca3f71336b6be37e3caacbb1f8060bd844b"
 dependencies = [
  "js-sys",
  "serde_core",
@@ -1676,7 +1676,7 @@ checksum = "38a91b4eaddff87b1cd1074985e3713da4af2c49742d1b356b2c01670a67a078"
 dependencies = [
  "cc",
  "downcast-rs",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "smallvec",
  "wayland-sys",
 ]
@@ -1688,7 +1688,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3c36a0f861ad76d0901f2800b46321410d9f73f2ea88aac0650d86c32688073"
 dependencies = [
  "bitflags 2.13.2",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "wayland-backend",
  "wayland-scanner",
 ]
@@ -1710,7 +1710,7 @@ version = "0.31.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a52d18780be9b1314328a3de5f930b73d2200112e3849ca6cb11822793fb34d"
 dependencies = [
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "wayland-client",
  "xcursor",
 ]
@@ -1935,7 +1935,7 @@ dependencies = [
  "hex",
  "libc",
  "ordered-stream",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "serde",
  "serde_repr",
  "tracing",

@@ -2444,13 +2444,17 @@ fn main() -> Result<(), Box<dyn Error>> {
                                                         b.signal_closed(id, 2)
                                                     });
                                                 }
-                                                open =
-                                                    Some((n.desktop_entry.clone(), n.app.clone()));
+                                                open = Some((
+                                                    n.desktop_entry.clone(),
+                                                    n.app.clone(),
+                                                    n.luna_page.clone(),
+                                                ));
                                             }
-                                            if let Some((entry, name)) = open {
+                                            if let Some((entry, name, page)) = open {
                                                 open_notification_source(
                                                     entry.as_deref(),
                                                     &name,
+                                                    page.as_deref(),
                                                     toplevels.as_ref(),
                                                     &apps,
                                                 );
@@ -2781,7 +2785,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                                     if let Some(key) = action_key {
                                         let id = n.id;
                                         if key == "default" {
-                                            open = Some((n.desktop_entry.clone(), n.app.clone()));
+                                            open = Some((
+                                                n.desktop_entry.clone(),
+                                                n.app.clone(),
+                                                n.luna_page.clone(),
+                                            ));
                                         }
                                         with_notifications(&bus_slot, |b| {
                                             b.signal_action(id, &key);
@@ -2793,10 +2801,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                                     }
                                 }
                                 if !keep && !removed {
-                                    if let Some((entry, name)) = open {
+                                    if let Some((entry, name, page)) = open {
                                         open_notification_source(
                                             entry.as_deref(),
                                             &name,
+                                            page.as_deref(),
                                             toplevels.as_ref(),
                                             &apps,
                                         );
@@ -2817,7 +2826,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                                             // Luna ma wpis `.desktop` — otwieramy/aktywujemy
                                             // aplikację lokalnie (aplikacje Luny nieobsługują
                                             // `ActionInvoked`, więc sam sygnał by nie zadziałał).
-                                            open = Some((n.desktop_entry.clone(), n.app.clone()));
+                                            open = Some((
+                                                n.desktop_entry.clone(),
+                                                n.app.clone(),
+                                                n.luna_page.clone(),
+                                            ));
                                             with_notifications(&bus_slot, |b| {
                                                 b.signal_closed(id, 2)
                                             });
@@ -2832,10 +2845,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                                             });
                                         }
                                     }
-                                    if let Some((entry, name)) = open {
+                                    if let Some((entry, name, page)) = open {
                                         open_notification_source(
                                             entry.as_deref(),
                                             &name,
+                                            page.as_deref(),
                                             toplevels.as_ref(),
                                             &apps,
                                         );
@@ -4630,7 +4644,8 @@ fn notification_from(inc: Incoming) -> Notification {
         .with_icon(icon)
         .with_id(inc.id)
         .with_actions(inc.actions)
-        .with_desktop_entry(inc.desktop_entry);
+        .with_desktop_entry(inc.desktop_entry)
+        .with_luna_page(inc.luna_page);
     n.timeout = timeout;
     n
 }
@@ -4643,6 +4658,7 @@ fn notification_from(inc: Incoming) -> Notification {
 fn open_notification_source(
     entry: Option<&str>,
     fallback_name: &str,
+    page: Option<&str>,
     toplevels: Option<&luna::toplevels::Toplevels>,
     apps: &[App],
 ) {
@@ -4658,6 +4674,14 @@ fn open_notification_source(
                 .position(|task| app_id_matches_entry(&task.app_id, stem))
             {
                 tl.show(index);
+                return;
+            }
+        }
+        // Powiadomienie Luna Store z hintem `luna-page=updates`: otwórz Sklep
+        // od razu na stronie aktualizacji (gdy okno już działa i tak nie ma
+        // drugiej instancji — pokazujemy istniejące okno powyżej).
+        if page == Some("updates") && stem.eq_ignore_ascii_case("eu.luna.Store") {
+            if open_store_updates() {
                 return;
             }
         }
@@ -5091,6 +5115,46 @@ fn strip_desktop_field_codes(value: &str) -> Option<String> {
 /// Przekazujemy nazwę pliku `.desktop` (np. `org.gnome.Nautilus`); Sklep sam
 /// dopasowuje ją do identyfikatora pakietu i otwiera jego szczegóły, gdzie jest
 /// przycisk usuwania. Gdy `Exec` jest bardziej jednoznaczne, używamy też jego.
+/// Ścieżka do binarki Sklepu: obok `luna-shell` (drzewo źródeł/portable) albo z PATH.
+fn store_binary() -> std::ffi::OsString {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("luna-store")))
+        .filter(|path| path.is_file())
+        .map(|path| path.into_os_string())
+        .unwrap_or_else(|| "luna-store".into())
+}
+
+fn spawn_store_args(args: &[&str]) -> bool {
+    let mut cmd = Command::new(store_binary());
+    cmd.args(args);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null());
+    match apps_log() {
+        Some(log) => {
+            cmd.stderr(std::process::Stdio::from(log));
+        }
+        None => {
+            cmd.stderr(std::process::Stdio::null());
+        }
+    }
+    match cmd.spawn() {
+        Ok(_) => {
+            log_apps(&format!("sklep: {}", args.join(" ")));
+            true
+        }
+        Err(err) => {
+            log_apps(&format!("nie udało się uruchomić Sklepu: {err}"));
+            false
+        }
+    }
+}
+
+/// Otwiera Sklep na stronie „Aktualizacje” (powiadomienie daemona).
+fn open_store_updates() -> bool {
+    spawn_store_args(&["--updates"])
+}
+
 fn open_store_package(app: &App) {
     let desktop_id = app
         .desktop_path
@@ -5110,29 +5174,8 @@ fn open_store_package(app: &App) {
     let Some(query) = desktop_id.or(exec_id) else {
         return;
     };
-    // Najpierw PATH (instalacja systemowa), potem katalog obok `luna-shell`
-    // (uruchomienie z drzewa źródeł lub z paczki portable).
-    let store_bin = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("luna-store")))
-        .filter(|path| path.is_file())
-        .map(|path| path.into_os_string())
-        .unwrap_or_else(|| "luna-store".into());
-    let mut cmd = Command::new(store_bin);
-    cmd.arg("--package").arg(&query);
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null());
-    match apps_log() {
-        Some(log) => {
-            cmd.stderr(std::process::Stdio::from(log));
-        }
-        None => {
-            cmd.stderr(std::process::Stdio::null());
-        }
-    }
-    match cmd.spawn() {
-        Ok(_) => log_apps(&format!("sklep: --package {query}")),
-        Err(err) => log_apps(&format!("nie udało się otworzyć Sklepu dla {query}: {err}")),
+    if !spawn_store_args(&["--package", &query]) {
+        log_apps(&format!("nie udało się otworzyć Sklepu dla {query}"));
     }
 }
 

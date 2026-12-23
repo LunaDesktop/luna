@@ -129,6 +129,8 @@ pub struct Notification {
     pub actions: Vec<(String, String)>,
     /// Wpis `.desktop` nadawcy — kliknięcie otwiera (lub aktywuje) tę aplikację.
     pub desktop_entry: Option<String>,
+    /// Strona do otwarcia w aplikacji po kliknięciu (hint `luna-page`).
+    pub luna_page: Option<String>,
     /// Identyfikator prośby `luna-security` (powiadomienie z lokalnymi akcjami).
     pub security_prompt: Option<String>,
     /// Czy serwer wysłał już `NotificationClosed` dla tego wpisu historii.
@@ -149,6 +151,7 @@ impl Notification {
             id: 0,
             actions: Vec::new(),
             desktop_entry: None,
+            luna_page: None,
             security_prompt: None,
             closed: false,
         }
@@ -174,6 +177,12 @@ impl Notification {
     /// Ustawia wpis `.desktop` nadawcy (klik w toast otwiera tę aplikację).
     pub fn with_desktop_entry(mut self, entry: Option<String>) -> Self {
         self.desktop_entry = entry.filter(|value| !value.trim().is_empty());
+        self
+    }
+
+    /// Ustawia stronę do otwarcia po kliknięciu (np. `updates`).
+    pub fn with_luna_page(mut self, page: Option<String>) -> Self {
+        self.luna_page = page.filter(|value| !value.trim().is_empty());
         self
     }
 
