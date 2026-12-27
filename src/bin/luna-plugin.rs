@@ -82,6 +82,57 @@ fn main() -> Result<(), Box<dyn Error>> {
                 entry.manifest.id, entry.manifest.version
             );
         }
+        "update" | "upgrade" => {
+            let catalog = fetch_catalog(&url_or(rest, &catalog_url))?;
+            let mut manager = PluginManager::system();
+            let target = rest.iter().find(|arg| !arg.starts_with('-'));
+            let mut pending: Vec<(String, String, String)> = Vec::new();
+            if let Some(id) = target {
+                let installed = manager
+                    .plugin(id)
+                    .map(|plugin| plugin.manifest.version.clone())
+                    .ok_or_else(|| format!("wtyczka `{id}` nie jest zainstalowana"))?;
+                let entry = catalog
+                    .plugins
+                    .iter()
+                    .find(|entry| entry.manifest.id == *id)
+                    .ok_or_else(|| format!("nie znaleziono wtyczki `{id}` w katalogu"))?;
+                if entry.manifest.version == installed {
+                    println!("wtyczka {id} jest aktualna ({installed})");
+                    return Ok(());
+                }
+                pending.push(((*id).to_owned(), installed, entry.manifest.version.clone()));
+            } else {
+                for plugin in manager.plugins() {
+                    if let Some(entry) = catalog
+                        .plugins
+                        .iter()
+                        .find(|entry| entry.manifest.id == plugin.manifest.id)
+                    {
+                        if entry.manifest.version != plugin.manifest.version {
+                            pending.push((
+                                plugin.manifest.id.clone(),
+                                plugin.manifest.version.clone(),
+                                entry.manifest.version.clone(),
+                            ));
+                        }
+                    }
+                }
+                if pending.is_empty() {
+                    println!("brak aktualizacji");
+                    return Ok(());
+                }
+            }
+            for (id, old, new) in pending {
+                let entry = catalog
+                    .plugins
+                    .iter()
+                    .find(|entry| entry.manifest.id == id)
+                    .ok_or_else(|| format!("nie znaleziono wtyczki `{id}` w katalogu"))?;
+                install_catalog_entry(&mut manager, entry)?;
+                println!("zaktualizowano {id}: {old} -> {new}");
+            }
+        }
         "remove" => {
             let id = rest
                 .iter()
@@ -143,6 +194,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                    luna-plugin catalog [--category K] [--locale pl]\n  \
                    luna-plugin list\n  \
                    luna-plugin updates\n  \
+                   luna-plugin update [<id>]\n  \
                    luna-plugin install <id>\n  \
                    luna-plugin remove <id>\n  \
                    luna-plugin run <id> [--placement desktop] [--locale pl]\n  \
