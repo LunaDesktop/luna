@@ -787,17 +787,17 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 [[package]]
 name = "libluna-core"
 version = "0.5.0"
-source = "git+https://github.com/LunaDesktop/libLuna.git#34d15e764f068f2193fe71681b06dbc04d3419ad"
+source = "git+https://github.com/LunaDesktop/libLuna.git#c8a02a9f9b38305805bf0280e1b851ef3432c704"
 
 [[package]]
 name = "libluna-i18n"
 version = "0.5.0"
-source = "git+https://github.com/LunaDesktop/libLuna.git#34d15e764f068f2193fe71681b06dbc04d3419ad"
+source = "git+https://github.com/LunaDesktop/libLuna.git#c8a02a9f9b38305805bf0280e1b851ef3432c704"
 
 [[package]]
 name = "libluna-platform"
 version = "0.5.0"
-source = "git+https://github.com/LunaDesktop/libLuna.git#34d15e764f068f2193fe71681b06dbc04d3419ad"
+source = "git+https://github.com/LunaDesktop/libLuna.git#c8a02a9f9b38305805bf0280e1b851ef3432c704"
 dependencies = [
  "calloop",
  "libc",
@@ -810,7 +810,7 @@ dependencies = [
 [[package]]
 name = "libluna-plugins"
 version = "0.5.0"
-source = "git+https://github.com/LunaDesktop/libLuna.git#34d15e764f068f2193fe71681b06dbc04d3419ad"
+source = "git+https://github.com/LunaDesktop/libLuna.git#c8a02a9f9b38305805bf0280e1b851ef3432c704"
 dependencies = [
  "flate2",
  "mlua",
@@ -823,7 +823,7 @@ dependencies = [
 [[package]]
 name = "libluna-render"
 version = "0.5.0"
-source = "git+https://github.com/LunaDesktop/libLuna.git#34d15e764f068f2193fe71681b06dbc04d3419ad"
+source = "git+https://github.com/LunaDesktop/libLuna.git#c8a02a9f9b38305805bf0280e1b851ef3432c704"
 dependencies = [
  "fontdue",
  "libluna-core",
@@ -835,7 +835,7 @@ dependencies = [
 [[package]]
 name = "libluna-services"
 version = "0.5.0"
-source = "git+https://github.com/LunaDesktop/libLuna.git#34d15e764f068f2193fe71681b06dbc04d3419ad"
+source = "git+https://github.com/LunaDesktop/libLuna.git#c8a02a9f9b38305805bf0280e1b851ef3432c704"
 dependencies = [
  "libluna-core",
 ]
@@ -843,7 +843,7 @@ dependencies = [
 [[package]]
 name = "libluna-widgets"
 version = "0.5.0"
-source = "git+https://github.com/LunaDesktop/libLuna.git#34d15e764f068f2193fe71681b06dbc04d3419ad"
+source = "git+https://github.com/LunaDesktop/libLuna.git#c8a02a9f9b38305805bf0280e1b851ef3432c704"
 dependencies = [
  "libluna-core",
  "libluna-render",
@@ -949,7 +949,7 @@ dependencies = [
 [[package]]
 name = "luna-text"
 version = "0.5.0"
-source = "git+https://github.com/LunaDesktop/libLuna.git#34d15e764f068f2193fe71681b06dbc04d3419ad"
+source = "git+https://github.com/LunaDesktop/libLuna.git#c8a02a9f9b38305805bf0280e1b851ef3432c704"
 dependencies = [
  "harfrust",
  "read-fonts",
