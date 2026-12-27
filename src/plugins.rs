@@ -19,6 +19,7 @@ const MAX_WIDGETS: usize = 4;
 pub struct PluginHost {
     manager: PluginManager,
     stamp: Option<std::time::SystemTime>,
+    prefs_stamp: Option<std::time::SystemTime>,
     last_check: Instant,
 }
 
@@ -26,9 +27,11 @@ impl PluginHost {
     pub fn new() -> Self {
         let manager = PluginManager::system();
         let stamp = dir_stamp(manager.plugins_dir());
+        let prefs_stamp = dir_stamp(&libluna_plugins::PluginPrefs::path(manager.config_dir()));
         Self {
             manager,
             stamp,
+            prefs_stamp,
             last_check: Instant::now(),
         }
     }
@@ -39,9 +42,16 @@ impl PluginHost {
         }
         self.last_check = Instant::now();
         let stamp = dir_stamp(self.manager.plugins_dir());
+        let prefs_stamp = dir_stamp(&libluna_plugins::PluginPrefs::path(
+            self.manager.config_dir(),
+        ));
         if stamp != self.stamp {
             self.stamp = stamp;
             self.manager.refresh();
+            self.prefs_stamp = prefs_stamp;
+        } else if prefs_stamp != self.prefs_stamp {
+            self.prefs_stamp = prefs_stamp;
+            self.manager.reload_prefs();
         }
     }
 
@@ -73,19 +83,29 @@ fn dir_stamp(dir: &std::path::Path) -> Option<std::time::SystemTime> {
 
 /// Height of one widget card (without y position).
 pub fn widget_height(view: &WidgetView) -> f64 {
+    widget_height_styled(view, false)
+}
+
+/// Height of one widget card, optionally in compact mode.
+pub fn widget_height_styled(view: &WidgetView, compact: bool) -> f64 {
     let items = view.items.len().min(6) as f64;
-    let mut height = 58.0;
+    let (base, subtitle, body, item, progress, min) = if compact {
+        (48.0, 13.0, 32.0, 17.0, 10.0, 56.0)
+    } else {
+        (58.0, 15.0, 36.0, 20.0, 12.0, 66.0)
+    };
+    let mut height = base;
     if !view.subtitle.is_empty() {
-        height += 15.0;
+        height += subtitle;
     }
     if !view.body.is_empty() || view.error.is_some() {
-        height += 36.0;
+        height += body;
     }
-    height += items * 20.0;
+    height += items * item;
     if view.progress.is_some() {
-        height += 12.0;
+        height += progress;
     }
-    height.max(66.0)
+    height.max(min)
 }
 
 /// Paint widgets in a vertical stack within `rect`; returns the used height.
@@ -93,7 +113,7 @@ pub fn paint_stack(ctx: &mut PaintCtx, rect: Rect, widgets: &[RenderedWidget]) -
     let mut y = rect.y();
     let mut used = 0.0;
     for widget in widgets.iter().take(MAX_WIDGETS) {
-        let height = widget_height(&widget.view);
+        let height = widget_height_styled(&widget.view, widget.style.compact);
         if y + height > rect.bottom() + 0.5 {
             break;
         }
@@ -163,8 +183,9 @@ pub fn paint_desktop_stack(
 
 fn paint_widget(ctx: &mut PaintCtx, rect: Rect, widget: &RenderedWidget) {
     let t = ctx.theme;
+    let compact = widget.style.compact;
     Surface::card().paint(ctx, rect);
-    let pad = 12.0;
+    let pad = if compact { 9.0 } else { 12.0 };
     let accent = widget
         .view
         .accent
@@ -181,22 +202,19 @@ fn paint_widget(ctx: &mut PaintCtx, rect: Rect, widget: &RenderedWidget) {
 
     let x = rect.x() + pad + 6.0;
     let width = (rect.right() - pad - x).max(0.0);
-    let mut y = rect.y() + 18.0;
+    let mut y = rect.y() + if compact { 13.0 } else { 18.0 };
     let title = if widget.view.title.trim().is_empty() {
         widget.name.as_str()
     } else {
         widget.view.title.as_str()
     };
-    ctx.label_left_fit(
-        x,
-        y,
-        title,
-        t.typography.body.size,
-        weight::BOLD,
-        t.colors.text,
-        width,
-    );
-    y += 15.0;
+    let title_size = if compact {
+        t.typography.caption.size
+    } else {
+        t.typography.body.size
+    };
+    ctx.label_left_fit(x, y, title, title_size, weight::BOLD, t.colors.text, width);
+    y += if compact { 12.0 } else { 15.0 };
     if !widget.view.subtitle.is_empty() {
         ctx.label_left_fit(
             x,
@@ -207,10 +225,11 @@ fn paint_widget(ctx: &mut PaintCtx, rect: Rect, widget: &RenderedWidget) {
             t.colors.dim_text,
             width,
         );
-        y += 15.0;
+        y += if compact { 12.0 } else { 15.0 };
     }
+    let block_gap = if compact { 5.0 } else { 7.0 };
     if let Some(error) = &widget.view.error {
-        y += 7.0;
+        y += block_gap;
         ctx.label_left_fit(
             x,
             y,
@@ -221,7 +240,7 @@ fn paint_widget(ctx: &mut PaintCtx, rect: Rect, widget: &RenderedWidget) {
             width,
         );
     } else if !widget.view.body.is_empty() {
-        y += 7.0;
+        y += block_gap;
         ctx.label_left_fit(
             x,
             y,
@@ -232,9 +251,11 @@ fn paint_widget(ctx: &mut PaintCtx, rect: Rect, widget: &RenderedWidget) {
             width,
         );
     }
+    let item_offset = if compact { 10.0 } else { 14.0 };
+    let item_step = if compact { 17.0 } else { 20.0 };
     for item in widget.view.items.iter().take(6) {
-        paint_item(ctx, x, y + 14.0, width, item);
-        y += 20.0;
+        paint_item(ctx, x, y + item_offset, width, item);
+        y += item_step;
     }
     if let Some(progress) = widget.view.progress {
         let track = Rect::from_xywh(x, rect.bottom() - 10.0, width, 4.0);
@@ -292,4 +313,3 @@ fn parse_hex(value: &str) -> Option<Color> {
 
 /// Re-exported for hosts that only need the placement enum.
 pub use libluna_plugins::Placement as PluginPlacement;
-
