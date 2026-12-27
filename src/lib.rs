@@ -26,6 +26,7 @@ pub mod notifications;
 pub mod osd;
 pub mod pam;
 pub mod panel;
+pub mod plugins;
 pub mod polkit;
 pub mod power;
 pub mod power_profile;

@@ -22,7 +22,8 @@ use std::time::{Duration, Instant};
 
 use libluna_core::desktop::{self, DesktopEntry, DesktopItemKind, DesktopSettings};
 use libluna_core::{
-    ButtonState, Event, PanelSettings, Point, PointerButton, Rect, ScrollEvent, Size, Theme,
+    ButtonState, Event, PanelPosition, PanelSettings, Point, PointerButton, Rect, ScrollEvent,
+    Size, Theme,
 };
 use libluna_i18n::LunaI18n;
 use libluna_platform::{run, AppConfig, Frame, InputRegion, LayerConfig};
@@ -30,6 +31,7 @@ use libluna_render::TextLayout;
 use libluna_widgets::PaintCtx;
 use luna::desktop as view;
 use luna::panel::{self, THICKNESS};
+use luna::plugins::PluginHost;
 
 /// Margines pulpitu względem krawędzi ekranu.
 const MARGIN: f64 = 16.0;
@@ -100,6 +102,8 @@ struct DesktopApp {
     menu: Option<Menu>,
     /// Pliki przeciągane nad pulpit (podświetlenie miejsca docelowego).
     drop_hint: Option<Point>,
+    /// Wtyczki Lua z widgetami pulpitu (`desktop`).
+    plugin_host: PluginHost,
 }
 
 impl DesktopApp {
@@ -137,6 +141,7 @@ impl DesktopApp {
             press: None,
             menu: None,
             drop_hint: None,
+            plugin_host: PluginHost::new(),
         }
     }
 
@@ -635,9 +640,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 impl DesktopApp {
     /// Rysuje klatkę, pożyczając scenę, motyw i silnik tekstu z `Frame`.
-    fn paint_in_frame(&self, frame: &mut Frame, placed: &[view::Placed]) {
+    fn paint_in_frame(&mut self, frame: &mut Frame, placed: &[view::Placed]) {
         let size = frame.size;
+        let locale = self.i18n.borrow().language_code().to_owned();
+        let widgets = self
+            .plugin_host
+            .render(libluna_plugins::Placement::Desktop, &locale);
+        let panel_at_bottom = self.panel.position == PanelPosition::Bottom;
         let mut ctx = PaintCtx::new(&mut *frame.scene, &frame.theme, frame.text);
         self.paint(&mut ctx, placed, size);
+        luna::plugins::paint_desktop_stack(&mut ctx, size, &widgets, panel_at_bottom);
     }
 }

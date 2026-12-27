@@ -34,6 +34,8 @@ use luna::clock_widget;
 use luna::dbus_notifications::{Incoming, NotificationsBus};
 use luna::notifications::{load_placement, Notification, Notifications};
 use luna::osd::Osd;
+use luna::plugins::PluginHost;
+use libluna_plugins::Placement;
 use luna::panel::{
     self, ActivePopup, App, CalendarAction, IndicatorKind, Launcher, LauncherCategory,
     LauncherSidebarHit, PanelState, Toggle, ToggleAction, WifiAction, THICKNESS,
@@ -168,6 +170,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut apps_checked = Instant::now();
     // Jedno miejsce śledzenia kursora dla paska, launchera i wszystkich popupów.
     let mut hover = Hover::new();
+    // Wtyczki Lua (widgety) — ładowane z ~/.local/share/luna/plugins.
+    let mut plugin_host = PluginHost::new();
 
     // Język mógł zmienić się w Ustawieniach — odbuduj etykiety, które są cachowane.
     let mut animating_popup = ActivePopup::None;
@@ -3443,6 +3447,17 @@ fn main() -> Result<(), Box<dyn Error>> {
 
         // ── Rysowanie sceny ──
         let preference = frame.preference();
+        let plugin_locale = i18n.borrow().language_code().to_owned();
+        let calendar_widgets = if animating_popup == ActivePopup::Calendar && anim_progress > 0.001 {
+            plugin_host.render(Placement::PopupCalendar, &plugin_locale)
+        } else {
+            Vec::new()
+        };
+        let quick_widgets = if animating_popup == ActivePopup::Quick && anim_progress > 0.001 {
+            plugin_host.render(Placement::PopupSettings, &plugin_locale)
+        } else {
+            Vec::new()
+        };
         let mut ctx = PaintCtx::new(frame.scene, theme, text);
 
         // Uwaga: **nie rysujemy przygaszonego tła**. Powierzchnia powłoki ma wysokość
@@ -3583,6 +3598,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                         true,
                         &i18n.borrow(),
                     );
+                    luna::plugins::paint_popup_stack(
+                        &mut ctx,
+                        cur_crect,
+                        frame.size,
+                        &calendar_widgets,
+                    );
                 }
                 ActivePopup::Notifications => {
                     let slide = (1.0 - anim_progress) * -10.0;
@@ -3694,6 +3715,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         media: media_info,
                     };
                     panel::paint_quick_panel(&mut ctx, cur, &data, &hover, &i18n.borrow());
+                    luna::plugins::paint_popup_stack(&mut ctx, cur, frame.size, &quick_widgets);
                 }
                 ActivePopup::TaskMenu => {
                     if let Some(menu) = &task_menu {

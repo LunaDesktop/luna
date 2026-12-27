@@ -64,6 +64,10 @@ name = "luna-usb-mount"
 path = "src/bin/luna-usb-mount.rs"
 
 [[bin]]
+name = "luna-plugin"
+path = "src/bin/luna-plugin.rs"
+
+[[bin]]
 name = "luna-security"
 path = "src/bin/luna-security.rs"
 
@@ -75,6 +79,7 @@ libluna-render = { git = "https://github.com/LunaDesktop/libLuna.git", package =
 libluna-i18n = { git = "https://github.com/LunaDesktop/luna-i18n.git", package = "luna-i18n", version = "0.5.0" }
 luna-region = { git = "https://github.com/LunaDesktop/luna-region.git", package = "luna-region", version = "0.5.0" }
 libluna-platform = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-platform", version = "0.5.0" }
+libluna-plugins = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-plugins", version = "0.5.0" }
 
 libc = "0.2"
 serde = { version = "1.0", features = ["derive"] }
