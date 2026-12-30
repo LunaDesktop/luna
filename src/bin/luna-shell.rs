@@ -23,10 +23,11 @@ use libluna_core::civil::CivilDate;
 use libluna_core::clock_state::{self, ClockActivity};
 use libluna_core::{
     ButtonState, Event, IconSettings, PanelLook, PanelPosition, PanelSettings, PointerButton, Rect,
-    ThemePreference,
+    Size, ThemePreference,
 };
 use libluna_i18n::LunaI18n;
 use libluna_platform::{run, AppConfig, Frame, InputRegion, LayerConfig};
+use libluna_plugins::Placement;
 use libluna_render::SoftwareRenderer;
 use libluna_widgets::{Hover, IconName, PaintCtx};
 use luna::calendar;
@@ -34,12 +35,11 @@ use luna::clock_widget;
 use luna::dbus_notifications::{Incoming, NotificationsBus};
 use luna::notifications::{load_placement, Notification, Notifications};
 use luna::osd::Osd;
-use luna::plugins::PluginHost;
-use libluna_plugins::Placement;
 use luna::panel::{
     self, ActivePopup, App, CalendarAction, IndicatorKind, Launcher, LauncherCategory,
     LauncherSidebarHit, PanelState, Toggle, ToggleAction, WifiAction, THICKNESS,
 };
+use luna::plugins::PluginHost;
 use luna::theme_schedule::ThemeSchedule;
 use luna_region::date_format::DateFormat;
 
@@ -2044,7 +2044,21 @@ fn main() -> Result<(), Box<dyn Error>> {
                             ActivePopup::Quick => {
                                 let qrect =
                                     panel::quick_panel_rect_at(bar, panel_position, &frame.theme);
-                                if let Some(hit) = panel::quick_hit(qrect, &frame.theme, pos) {
+                                let locale = i18n.borrow().language_code().to_owned();
+                                let plugin_hit = popup_widget_at(
+                                    &mut plugin_host,
+                                    &locale,
+                                    Placement::PopupSettings,
+                                    qrect,
+                                    frame.size,
+                                    pos,
+                                );
+                                if let Some(id) = plugin_hit {
+                                    open_plugin_view(&id);
+                                    target_progress = 0.0;
+                                    handled = true;
+                                } else if let Some(hit) = panel::quick_hit(qrect, &frame.theme, pos)
+                                {
                                     if stats {
                                         eprintln!("luna-shell: quick {:?}", hit);
                                     }
@@ -2368,7 +2382,20 @@ fn main() -> Result<(), Box<dyn Error>> {
                                     text,
                                     &state,
                                 );
-                                if crect.contains(pos) {
+                                let locale = i18n.borrow().language_code().to_owned();
+                                let plugin_hit = popup_widget_at(
+                                    &mut plugin_host,
+                                    &locale,
+                                    Placement::PopupCalendar,
+                                    crect,
+                                    frame.size,
+                                    pos,
+                                );
+                                if let Some(id) = plugin_hit {
+                                    open_plugin_view(&id);
+                                    target_progress = 0.0;
+                                    handled = true;
+                                } else if crect.contains(pos) {
                                     if let Some(act) = panel::calendar_popup_hit(
                                         crect,
                                         &frame.theme,
@@ -3448,7 +3475,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         // ── Rysowanie sceny ──
         let preference = frame.preference();
         let plugin_locale = i18n.borrow().language_code().to_owned();
-        let calendar_widgets = if animating_popup == ActivePopup::Calendar && anim_progress > 0.001 {
+        let calendar_widgets = if animating_popup == ActivePopup::Calendar && anim_progress > 0.001
+        {
             plugin_host.render(Placement::PopupCalendar, &plugin_locale)
         } else {
             Vec::new()
@@ -3979,6 +4007,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     });
     if restart.load(std::sync::atomic::Ordering::Relaxed) {
+        // Pod nadzorcą sesji (`luna-session`) oddajemy sterowanie jemu — kod 75
+        // oznacza „restart bez kary” i nie duplikujemy powłoki. Poza sesją
+        // (ręczne uruchomienie) zachowujemy dotychczasowe samoodtworzenie.
+        if std::env::var_os("LUNA_SESSION_SUPERVISED").is_some() {
+            std::process::exit(75);
+        }
         if let Ok(exe) = std::env::current_exe() {
             let _ = std::process::Command::new(exe).spawn();
         }
@@ -5511,6 +5545,35 @@ fn open_calendar_app(year: i64, month: u32, day: Option<u32>) {
     if let Err(err) = command.spawn() {
         eprintln!("luna-shell: nie udało się uruchomić luna-clock: {err}");
     }
+}
+
+/// Otwiera okno szczegółów wtyczki (`luna-plugin-view`).
+fn open_plugin_view(id: &str) {
+    if let Err(err) = Command::new("luna-plugin-view")
+        .arg("--plugin")
+        .arg(id)
+        .spawn()
+    {
+        eprintln!("luna-shell: nie udało się uruchomić luna-plugin-view ({id}): {err}");
+    }
+}
+
+/// Zwraca identyfikator wtyczki, której karta w stosie obok popupu została kliknięta.
+fn popup_widget_at(
+    plugin_host: &mut PluginHost,
+    locale: &str,
+    placement: Placement,
+    popup: Rect,
+    bounds: Size,
+    pos: libluna_core::Point,
+) -> Option<String> {
+    let widgets = plugin_host.render(placement, locale);
+    let rects = luna::plugins::popup_stack_rects(popup, bounds, &widgets);
+    widgets
+        .iter()
+        .zip(rects)
+        .find(|(_, rect)| rect.contains(pos))
+        .map(|(widget, _)| widget.plugin_id.clone())
 }
 
 fn now_clock_hhmm() -> String {

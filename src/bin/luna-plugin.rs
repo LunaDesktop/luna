@@ -29,14 +29,19 @@ fn main() -> Result<(), Box<dyn Error>> {
             let catalog = fetch_catalog(&url_or(rest, &catalog_url))?;
             for entry in catalog.by_category(category.as_deref(), &locale) {
                 let manifest = &entry.manifest;
-                // 5 kolumn TSV: id, nazwa, wersja, opis, kategoria (kanoniczna).
+                let image = entry.image_urls.first().cloned().unwrap_or_default();
+                // TSV: id, nazwa, wersja, opis, kategoria, autor, licencja, strona, obrazek.
                 println!(
-                    "{}\t{}\t{}\t{}\t{}",
-                    manifest.id,
-                    manifest.display_name(&locale),
-                    manifest.version,
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    clean(&manifest.id),
+                    clean(&manifest.display_name(&locale)),
+                    clean(&manifest.version),
                     clean(&manifest.display_description(&locale)),
-                    clean(&manifest.category)
+                    clean(&manifest.category),
+                    clean(&manifest.author),
+                    clean(manifest.license.as_deref().unwrap_or("")),
+                    clean(manifest.homepage.as_deref().unwrap_or("")),
+                    clean(&image)
                 );
             }
         }
@@ -58,7 +63,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     .iter()
                     .find(|entry| entry.manifest.id == plugin.manifest.id)
                 {
-                    if entry.manifest.version != plugin.manifest.version {
+                    if version_newer(&entry.manifest.version, &plugin.manifest.version) {
                         println!("{}\t{}", plugin.manifest.id, entry.manifest.version);
                     }
                 }
@@ -76,6 +81,17 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .find(|entry| entry.manifest.id == *id)
                 .ok_or_else(|| format!("nie znaleziono wtyczki `{id}` w katalogu"))?;
             let mut manager = PluginManager::system();
+            if let Some(installed) = manager.plugin(id) {
+                if compare_versions(&entry.manifest.version, &installed.manifest.version)
+                    == std::cmp::Ordering::Less
+                {
+                    println!(
+                        "wtyczka {id} jest nowsza ({}) niż w katalogu ({}) — pomijam",
+                        installed.manifest.version, entry.manifest.version
+                    );
+                    return Ok(());
+                }
+            }
             install_catalog_entry(&mut manager, entry)?;
             println!(
                 "zainstalowano {} {}",
@@ -97,7 +113,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     .iter()
                     .find(|entry| entry.manifest.id == *id)
                     .ok_or_else(|| format!("nie znaleziono wtyczki `{id}` w katalogu"))?;
-                if entry.manifest.version == installed {
+                if !version_newer(&entry.manifest.version, &installed) {
                     println!("wtyczka {id} jest aktualna ({installed})");
                     return Ok(());
                 }
@@ -109,7 +125,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         .iter()
                         .find(|entry| entry.manifest.id == plugin.manifest.id)
                     {
-                        if entry.manifest.version != plugin.manifest.version {
+                        if version_newer(&entry.manifest.version, &plugin.manifest.version) {
                             pending.push((
                                 plugin.manifest.id.clone(),
                                 plugin.manifest.version.clone(),
@@ -152,14 +168,40 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .unwrap_or(Placement::Desktop);
             let locale = arg_value(rest, "--locale").unwrap_or_else(|| "pl".to_owned());
             let mut manager = PluginManager::system();
-            let widgets = manager.render(placement, &locale);
-            if let Some(widget) = widgets.iter().find(|widget| widget.plugin_id == *id) {
-                println!("{}", serde_json::to_string_pretty(&widget.view)?);
-            } else {
+            let Some(plugin) = manager.plugin(id) else {
+                return Err(format!("nie znaleziono wtyczki `{id}`").into());
+            };
+            if !plugin.manifest.placements.contains(&placement) {
                 return Err(
                     format!("wtyczka `{id}` nie deklaruje umiejscowienia {placement}").into(),
                 );
             }
+            let available = plugin.manifest.placements.clone();
+            // Podgląd działa niezależnie od przełączników widoczności w prefs.json.
+            manager.prefs_mut().set_enabled(id, true);
+            manager
+                .prefs_mut()
+                .set_placement(id, placement, &available, true);
+            let widgets = manager.render(placement, &locale);
+            if let Some(widget) = widgets.iter().find(|widget| widget.plugin_id == *id) {
+                println!("{}", serde_json::to_string_pretty(&widget.view)?);
+            } else {
+                return Err(format!("nie udało się wyrenderować wtyczki `{id}`").into());
+            }
+        }
+        "detail" => {
+            let id = rest
+                .iter()
+                .find(|arg| !arg.starts_with('-'))
+                .ok_or("użycie: luna-plugin detail <id> [--locale pl]")?;
+            let locale = arg_value(rest, "--locale")
+                .or_else(|| std::env::var("LANG").ok())
+                .unwrap_or_else(|| "pl".to_owned());
+            let mut manager = PluginManager::system();
+            let detail = manager
+                .render_detail_at(id, &locale, std::time::Instant::now(), true)
+                .ok_or_else(|| format!("nie znaleziono wtyczki `{id}`"))?;
+            println!("{}", serde_json::to_string_pretty(&detail.view)?);
         }
         "validate" => {
             let dir = rest
@@ -198,6 +240,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                    luna-plugin install <id>\n  \
                    luna-plugin remove <id>\n  \
                    luna-plugin run <id> [--placement desktop] [--locale pl]\n  \
+                   luna-plugin detail <id> [--locale pl]\n  \
                    luna-plugin validate <katalog>\n  \
                    luna-plugin dir\n\n\
                  Katalog: {DEFAULT_CATALOG_URL} (nadpisywany przez LUNA_PLUGIN_CATALOG)"
@@ -214,6 +257,58 @@ fn arg_value(args: &[String], flag: &str) -> Option<String> {
     args.iter()
         .position(|arg| arg == flag)
         .and_then(|index| args.get(index + 1).cloned())
+}
+
+/// Wersja porównywana segmentami (liczby numerycznie, tekst bez rozróżniania wielkości).
+fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ia = a.chars().peekable();
+    let mut ib = b.chars().peekable();
+    loop {
+        match (ia.peek().copied(), ib.peek().copied()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(ca), Some(cb)) => {
+                let na = ca.is_ascii_digit();
+                let nb = cb.is_ascii_digit();
+                let mut ta = String::new();
+                let mut tb = String::new();
+                if na && nb {
+                    while let Some(c) = ia.peek().copied().filter(char::is_ascii_digit) {
+                        ta.push(c);
+                        ia.next();
+                    }
+                    while let Some(c) = ib.peek().copied().filter(char::is_ascii_digit) {
+                        tb.push(c);
+                        ib.next();
+                    }
+                    let ta = ta.trim_start_matches('0');
+                    let tb = tb.trim_start_matches('0');
+                    let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                } else {
+                    while let Some(c) = ia.peek().copied().filter(|c| !c.is_ascii_digit()) {
+                        ta.push(c);
+                        ia.next();
+                    }
+                    while let Some(c) = ib.peek().copied().filter(|c| !c.is_ascii_digit()) {
+                        tb.push(c);
+                        ib.next();
+                    }
+                    let ord = ta.to_lowercase().cmp(&tb.to_lowercase());
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn version_newer(candidate: &str, current: &str) -> bool {
+    compare_versions(candidate, current) == std::cmp::Ordering::Greater
 }
 
 fn url_or(args: &[String], default: &str) -> String {

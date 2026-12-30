@@ -1,6 +1,6 @@
 [package]
 name = "luna"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
 rust-version = "1.80"
@@ -68,18 +68,22 @@ name = "luna-plugin"
 path = "src/bin/luna-plugin.rs"
 
 [[bin]]
+name = "luna-plugin-view"
+path = "src/bin/luna-plugin-view.rs"
+
+[[bin]]
 name = "luna-security"
 path = "src/bin/luna-security.rs"
 
 [dependencies]
-libluna-core = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-core", version = "0.5.0" }
-libluna-services = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-services", version = "0.5.0" }
-libluna-widgets = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-widgets", version = "0.5.0" }
-libluna-render = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-render", version = "0.5.0" }
-libluna-i18n = { git = "https://github.com/LunaDesktop/luna-i18n.git", package = "luna-i18n", version = "0.5.0" }
-luna-region = { git = "https://github.com/LunaDesktop/luna-region.git", package = "luna-region", version = "0.5.0" }
-libluna-platform = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-platform", version = "0.5.0" }
-libluna-plugins = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-plugins", version = "0.5.0" }
+libluna-core = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-core", version = "0.5.1" }
+libluna-services = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-services", version = "0.5.1" }
+libluna-widgets = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-widgets", version = "0.5.1" }
+libluna-render = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-render", version = "0.5.1" }
+libluna-i18n = { git = "https://github.com/LunaDesktop/luna-i18n.git", package = "luna-i18n", version = "0.5.1" }
+luna-region = { git = "https://github.com/LunaDesktop/luna-region.git", package = "luna-region", version = "0.5.1" }
+libluna-platform = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-platform", version = "0.5.1" }
+libluna-plugins = { git = "https://github.com/LunaDesktop/libLuna.git", package = "libluna-plugins", version = "0.5.1" }
 
 libc = "0.2"
 serde = { version = "1.0", features = ["derive"] }

@@ -204,7 +204,13 @@ pub fn paint(
             item.icon.width(),
             item.icon.height(),
         );
-        paint_icon(ctx, icon_for_entry(&item.entry), icon, t.colors.text);
+        if item.entry.kind == DesktopItemKind::Dir {
+            // Foldery na pulpicie są płaskim, maślanym katalogiem (jak w liście
+            // plików), a nie kafelkiem aplikacji menedżera plików.
+            libluna_widgets::icon::folder(ctx, t.colors.text, icon);
+        } else {
+            paint_icon(ctx, icon_for_entry(&item.entry), icon, t.colors.text);
+        }
         if settings.labels {
             let label = ellipsize(
                 &item.entry.name,

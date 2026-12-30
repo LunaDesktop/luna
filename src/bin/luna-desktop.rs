@@ -27,6 +27,7 @@ use libluna_core::{
 };
 use libluna_i18n::LunaI18n;
 use libluna_platform::{run, AppConfig, Frame, InputRegion, LayerConfig};
+use libluna_plugins::RenderedWidget;
 use libluna_render::TextLayout;
 use libluna_widgets::PaintCtx;
 use luna::desktop as view;
@@ -73,6 +74,15 @@ struct Press {
     exported: bool,
 }
 
+/// Trwające przeciąganie widgetu wtyczki na pulpicie.
+struct WidgetDrag {
+    plugin_id: String,
+    offset: Point,
+    current: Point,
+    start_pointer: Point,
+    moved: bool,
+}
+
 struct DesktopApp {
     /// Instancja tłumaczeń pulpitu.
     i18n: Rc<RefCell<LunaI18n>>,
@@ -104,6 +114,9 @@ struct DesktopApp {
     drop_hint: Option<Point>,
     /// Wtyczki Lua z widgetami pulpitu (`desktop`).
     plugin_host: PluginHost,
+    widgets: Vec<RenderedWidget>,
+    widget_rects: Vec<Rect>,
+    widget_drag: Option<WidgetDrag>,
 }
 
 impl DesktopApp {
@@ -142,7 +155,115 @@ impl DesktopApp {
             menu: None,
             drop_hint: None,
             plugin_host: PluginHost::new(),
+            widgets: Vec::new(),
+            widget_rects: Vec::new(),
+            widget_drag: None,
         }
+    }
+
+    /// Odświeża widgety wtyczek i ich prostokąty (z zapisanymi pozycjami).
+    fn refresh_widgets(&mut self, size: Size) {
+        let locale = self.i18n.borrow().language_code().to_owned();
+        let mut widgets = self
+            .plugin_host
+            .render(libluna_plugins::Placement::Desktop, &locale);
+        // Na małym ekranie (np. 1024×768) karty automatycznie przechodzą w tryb
+        // kompaktowy, żeby wszystkie zmieściły się w obszarze roboczym.
+        let area =
+            luna::plugins::desktop_work_area(size, self.panel.position == PanelPosition::Bottom);
+        if area.height() < 820.0 || area.width() < 1280.0 {
+            for widget in &mut widgets {
+                widget.style.compact = true;
+            }
+        }
+        self.widgets = widgets;
+        self.recompute_widget_rects(size);
+    }
+
+    fn recompute_widget_rects(&mut self, size: Size) {
+        let mut positions = std::collections::HashMap::new();
+        for widget in &self.widgets {
+            if let Some(position) = self
+                .plugin_host
+                .manager()
+                .prefs()
+                .desktop_position(self.output, &widget.plugin_id)
+            {
+                positions.insert(widget.plugin_id.clone(), position);
+            }
+        }
+        let panel_on_bottom = self.panel.position == PanelPosition::Bottom;
+        let dragging = self
+            .widget_drag
+            .as_ref()
+            .map(|drag| (drag.plugin_id.as_str(), drag.current));
+        self.widget_rects = luna::plugins::desktop_widget_rects(
+            size,
+            &self.widgets,
+            panel_on_bottom,
+            &positions,
+            dragging,
+        );
+    }
+
+    fn widget_at(&self, point: Point) -> Option<usize> {
+        self.widget_rects
+            .iter()
+            .position(|rect| rect.contains(point))
+    }
+
+    fn finish_widget_drag(&mut self, size: Size, at: Option<Point>) {
+        if let (Some(drag), Some(at)) = (self.widget_drag.as_mut(), at) {
+            drag.current = Point::new(at.x - drag.offset.x, at.y - drag.offset.y);
+            if distance(drag.start_pointer, at) > 3.0 {
+                drag.moved = true;
+            }
+        }
+        self.recompute_widget_rects(size);
+        let Some(drag) = self.widget_drag.take() else {
+            return;
+        };
+        if !drag.moved {
+            // Kliknięcie bez przeciągania otwiera okno szczegółów wtyczki.
+            let _ = std::process::Command::new("luna-plugin-view")
+                .arg("--plugin")
+                .arg(&drag.plugin_id)
+                .spawn();
+            return;
+        }
+        let Some(index) = self
+            .widgets
+            .iter()
+            .position(|widget| widget.plugin_id == drag.plugin_id)
+        else {
+            return;
+        };
+        let Some(rect) = self.widget_rects.get(index).copied() else {
+            return;
+        };
+        let height = luna::plugins::widget_height_styled(
+            &self.widgets[index].view,
+            self.widgets[index].style.compact,
+        );
+        let panel_on_bottom = self.panel.position == PanelPosition::Bottom;
+        let area = luna::plugins::desktop_work_area(size, panel_on_bottom);
+        let usable_x = (size.width - rect.width()).max(0.0);
+        let usable_y = (area.bottom() - height - area.y()).max(0.0);
+        let fx = if usable_x > 0.0 {
+            rect.x() / usable_x
+        } else {
+            0.0
+        };
+        let fy = if usable_y > 0.0 {
+            (rect.y() - area.y()) / usable_y
+        } else {
+            0.0
+        };
+        self.plugin_host
+            .manager_mut()
+            .prefs_mut()
+            .set_desktop_position(self.output, &drag.plugin_id, fx, fy);
+        let _ = self.plugin_host.manager().save_prefs();
     }
 
     /// Instancja tłumaczeń pulpitu.
@@ -354,6 +475,18 @@ impl DesktopApp {
             match event {
                 Event::PointerMotion { position, .. } => {
                     self.pointer = Some(*position);
+                    if self.widget_drag.is_some() {
+                        if let Some(drag) = self.widget_drag.as_mut() {
+                            if distance(drag.start_pointer, *position) > 3.0 {
+                                drag.moved = true;
+                            }
+                            drag.current =
+                                Point::new(position.x - drag.offset.x, position.y - drag.offset.y);
+                        }
+                        self.hovered = None;
+                        self.recompute_widget_rects(size);
+                        continue;
+                    }
                     if let Some(press) = &mut self.press {
                         if !press.dragging && distance(press.start, *position) > DRAG_THRESHOLD {
                             press.dragging = true;
@@ -380,6 +513,10 @@ impl DesktopApp {
                         continue;
                     }
                     if button.state != ButtonState::Pressed {
+                        if self.widget_drag.is_some() {
+                            self.finish_widget_drag(size, Some(button.position));
+                            continue;
+                        }
                         self.release(frame, placed, button.position);
                         continue;
                     }
@@ -391,6 +528,27 @@ impl DesktopApp {
                             self.run_menu_action(action, placed);
                         } else {
                             self.menu = None;
+                        }
+                        continue;
+                    }
+                    if let Some(index) = self.widget_at(button.position) {
+                        self.selected = None;
+                        self.hovered = None;
+                        self.last_click = None;
+                        if button.button == PointerButton::Left {
+                            let rect = self.widget_rects[index];
+                            if let Some(widget) = self.widgets.get(index) {
+                                self.widget_drag = Some(WidgetDrag {
+                                    plugin_id: widget.plugin_id.clone(),
+                                    offset: Point::new(
+                                        button.position.x - rect.x(),
+                                        button.position.y - rect.y(),
+                                    ),
+                                    current: Point::new(rect.x(), rect.y()),
+                                    start_pointer: button.position,
+                                    moved: false,
+                                });
+                            }
                         }
                         continue;
                     }
@@ -620,6 +778,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             app.rescan();
         }
         let (placed, _area) = app.layout(frame.size);
+        app.refresh_widgets(frame.size);
         app.handle(frame, &placed);
         // Cała powierzchnia przyjmuje kliknięcia — pulpit jest najniższą warstwą,
         // więc nie odbiera ich oknom (one mają wyższe `z`).
@@ -642,13 +801,9 @@ impl DesktopApp {
     /// Rysuje klatkę, pożyczając scenę, motyw i silnik tekstu z `Frame`.
     fn paint_in_frame(&mut self, frame: &mut Frame, placed: &[view::Placed]) {
         let size = frame.size;
-        let locale = self.i18n.borrow().language_code().to_owned();
-        let widgets = self
-            .plugin_host
-            .render(libluna_plugins::Placement::Desktop, &locale);
-        let panel_at_bottom = self.panel.position == PanelPosition::Bottom;
+        self.recompute_widget_rects(size);
         let mut ctx = PaintCtx::new(&mut *frame.scene, &frame.theme, frame.text);
         self.paint(&mut ctx, placed, size);
-        luna::plugins::paint_desktop_stack(&mut ctx, size, &widgets, panel_at_bottom);
+        luna::plugins::paint_desktop_widgets(&mut ctx, &self.widgets, &self.widget_rects);
     }
 }

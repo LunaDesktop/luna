@@ -257,3 +257,7 @@ Do not disturb = Nie przeszkadzać
 Wants to use: {capability} = Prosi o dostęp: {capability}
 Remember for this app = Zapamiętaj dla tej aplikacji
 Remembered for this app = Zapamiętane dla tej aplikacji
+Loading… = Wczytywanie…
+Refresh = Odśwież
+Plugin not found = Nie znaleziono wtyczki
+Could not load plugin = Nie udało się wczytać wtyczki
