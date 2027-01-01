@@ -3,8 +3,8 @@
 //! Model jest czysty (bez okna), więc łatwo go testować i podglądać headless.
 
 use libluna_core::style::weight;
-use libluna_core::Rect;
-use libluna_widgets::{paint_icon, IconName, PaintCtx, Surface};
+use libluna_core::{IconTheme, Rect};
+use libluna_widgets::{paint_icon_themed, IconName, PaintCtx, Surface};
 
 /// Czas wchodzenia (s).
 const FADE_IN: f64 = 0.18;
@@ -82,7 +82,13 @@ impl Osd {
         ctx.scene
             .fill_rounded_rect(icon, t.radius.small, t.colors.accent.scale_alpha(0.18 * a));
         let icon_inner = Rect::from_xywh(icon.x() + 10.0, icon.y() + 10.0, 20.0, 20.0);
-        paint_icon(ctx, self.icon, icon_inner, t.colors.accent.scale_alpha(a));
+        paint_icon_themed(
+            ctx,
+            self.icon,
+            icon_inner,
+            t.colors.accent.scale_alpha(a),
+            IconTheme::Monochrome,
+        );
 
         // Etykieta i wartość procentowa.
         let text_x = icon.right() + t.spacing.md;

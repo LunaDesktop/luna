@@ -128,11 +128,13 @@ pub fn running() -> bool {
 
 /// Ustawia domyślne wyjście (albo wejście) po identyfikatorze z `wpctl`.
 pub fn set_default(id: u32) -> bool {
-    Command::new("wpctl")
-        .args(["set-default", &id.to_string()])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    let id = id.to_string();
+    crate::system::run_timeout(
+        "wpctl",
+        &["set-default", &id],
+        Duration::from_millis(1500),
+    )
+    .is_some()
 }
 
 /// Nazwa węzła danego id (`node.name` z `wpctl inspect`).
@@ -294,11 +296,11 @@ fn spawn_chain() {
 }
 
 fn stop_chain() {
-    let _ = Command::new("pkill")
-        .args(["-f", "pipewire -c luna-equalizer.conf"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let _ = crate::system::run_timeout(
+        "pkill",
+        &["-f", "pipewire -c luna-equalizer.conf"],
+        Duration::from_millis(1500),
+    );
     // Daj PipeWire chwilę na zwolnienie nazwy węzła przed ponownym startem.
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline && status().eq_id.is_some() {
@@ -336,16 +338,18 @@ fn parse_volume(text: &str) -> Option<(f32, bool)> {
 }
 
 fn set_node_volume(id: u32, volume: f32, muted: bool) {
-    let _ = Command::new("wpctl")
-        .args(["set-volume", &id.to_string(), &format!("{volume:.2}")])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = Command::new("wpctl")
-        .args(["set-mute", &id.to_string(), if muted { "1" } else { "0" }])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let id = id.to_string();
+    let volume = format!("{volume:.2}");
+    let _ = crate::system::run_timeout(
+        "wpctl",
+        &["set-volume", &id, &volume],
+        Duration::from_millis(1500),
+    );
+    let _ = crate::system::run_timeout(
+        "wpctl",
+        &["set-mute", &id, if muted { "1" } else { "0" }],
+        Duration::from_millis(1500),
+    );
 }
 
 fn log_file() -> Option<PathBuf> {
@@ -357,14 +361,8 @@ fn log_file() -> Option<PathBuf> {
 }
 
 fn run(program: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(program)
-        .args(args)
-        .env("LC_ALL", "C")
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    // Limit czasu jak w `system::run`: `wpctl` nie może zawiesić UI.
+    crate::system::run_timeout(program, args, Duration::from_millis(1500))
 }
 
 /// Generuje konfigurację PipeWire z łańcuchem LADSPA.

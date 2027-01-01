@@ -201,6 +201,9 @@ fn semantic_icon(hint: &str) -> IconName {
         "settings" => IconName::Settings,
         "globe" | "network" | "connect" => IconName::Globe,
         "chat" | "message" => IconName::Chat,
+        "system" | "resources" | "cpu" | "memory" => IconName::Memory,
+        "disk" | "storage" => IconName::Memory,
+        "currency" | "money" | "rates" => IconName::Calculator,
         _ => IconName::Component,
     }
 }
@@ -292,7 +295,7 @@ fn handle_events(
                     .map(|detail| detail_height(detail, width))
                     .unwrap_or(0.0);
                 let max = (total - viewport.height()).max(0.0);
-                app.scroll = (app.scroll - scroll.dy).clamp(0.0, max);
+                app.scroll = (app.scroll + scroll.dy).clamp(0.0, max);
             }
             Event::Window(WindowEvent::CloseRequested) => app.pending_close = true,
             _ => {}
@@ -351,7 +354,14 @@ fn paint_message(ctx: &mut PaintCtx, viewport: Rect, message: &str, error: bool,
 }
 
 fn paint(app: &mut App, scene: &mut Scene, size: Size, theme: &Theme, text: &dyn TextLayout) {
-    scene.fill_rect(Rect::from_size(size), theme.colors.window_bg);
+    // Translucent window backdrop (like shell cards): the wallpaper shows through
+    // and the cards keep the system's card transparency instead of an opaque slab.
+    let dark = matches!(theme.appearance, libluna_core::style::Appearance::Dark);
+    let backdrop_alpha = if dark { 0.62 } else { 0.72 };
+    scene.fill_rect(
+        Rect::from_size(size),
+        theme.colors.window_bg.with_alpha(backdrop_alpha),
+    );
     let header = header_rect(size, theme);
     let header_bar = HeaderBar::new().controls(ControlsSide::Right);
     let toolbar_rect = header_bar.controls_layout(header, theme).content;
@@ -371,6 +381,9 @@ fn paint(app: &mut App, scene: &mut Scene, size: Size, theme: &Theme, text: &dyn
     let detail = app.detail.as_ref();
 
     let mut ctx = PaintCtx::new(scene, theme, text);
+    if theme.glass > 0.01 {
+        libluna_widgets::paint_glass_backdrop(&mut ctx, Rect::from_size(size));
+    }
     header_bar.paint(&mut ctx, header, controls_hover);
     toolbar_for(detail, &app.plugin_id).paint(
         &mut ctx,
@@ -405,9 +418,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut app = App::new(plugin_id.clone(), manual_locale, i18n_rt);
     let settings = ThemeSettings::load();
     let system_dark = appearance::system_dark();
+    let app_id = libluna_plugins::pseudo_app_id(&plugin_id);
     let config = AppConfig::new(plugin_id)
         .poll(move || poll_i18n.borrow_mut().poll_config())
-        .app_id("eu.luna.PluginView")
+        .app_id(app_id)
+        .transparent(true)
         .initial_size(540, 720)
         .settings(settings)
         .system_dark(system_dark)

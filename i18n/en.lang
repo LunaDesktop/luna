@@ -261,3 +261,6 @@ Loading… = Loading…
 Refresh = Refresh
 Plugin not found = Plugin not found
 Could not load plugin = Could not load plugin
+Battery {n}% · charging · {m} min to full = Battery {n}% · charging · {m} min to full
+Remove Widget = Remove Widget
+Move to {monitor} = Move to {monitor}

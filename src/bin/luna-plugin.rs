@@ -158,6 +158,23 @@ fn main() -> Result<(), Box<dyn Error>> {
             remove_catalog_plugin(&mut manager, id)?;
             println!("usunięto {id}");
         }
+        "apps" | "pseudo-apps" => {
+            let locale = arg_value(rest, "--locale")
+                .or_else(|| std::env::var("LANG").ok())
+                .unwrap_or_else(|| "en".to_owned());
+            let mut manager = PluginManager::system();
+            manager.refresh();
+            let changed = manager.sync_pseudo_apps()?;
+            for plugin in manager.pseudo_app_plugins() {
+                println!(
+                    "{}\t{}\t{}",
+                    plugin.manifest.id,
+                    plugin.manifest.display_name(&locale),
+                    libluna_plugins::pseudo_app_desktop_file(&plugin.manifest.id)
+                );
+            }
+            eprintln!("zaktualizowano {changed} plików .desktop");
+        }
         "run" => {
             let id = rest
                 .iter()
@@ -239,6 +256,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                    luna-plugin update [<id>]\n  \
                    luna-plugin install <id>\n  \
                    luna-plugin remove <id>\n  \
+                   luna-plugin apps [--locale pl]\n  \
                    luna-plugin run <id> [--placement desktop] [--locale pl]\n  \
                    luna-plugin detail <id> [--locale pl]\n  \
                    luna-plugin validate <katalog>\n  \

@@ -750,9 +750,19 @@ fn run_daemon() -> Result<(), Box<dyn Error>> {
     daemon.enforce.recover_stale();
     while RUNNING.load(Ordering::Relaxed) {
         daemon.tick();
+        // Gdy monitor jest wyłączony śpimy 2 s; przy braku oczekujących próśb
+        // 1 s (zgodnie z cyklem PipeWire — 4× mniej skanów `/proc`). Decyzje z UI
+        // i tak budzą pętlę natychmiast przez `inotify`.
+        let interval = if !daemon.enabled {
+            Duration::from_secs(2)
+        } else if daemon.prompts.is_empty() {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_millis(250)
+        };
         match &waiter {
-            Some(waiter) => waiter.wait(Duration::from_millis(250)),
-            None => std::thread::sleep(Duration::from_millis(250)),
+            Some(waiter) => waiter.wait(interval),
+            None => std::thread::sleep(interval),
         }
     }
     // Bezwzględne odblokowanie procesów i sprzątnięcie nft/cgroup.

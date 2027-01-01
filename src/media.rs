@@ -41,10 +41,15 @@ impl Media {
             };
             loop {
                 let fresh = query(conn);
+                let sleep_for = match &fresh {
+                    Some(info) if info.playing => Duration::from_millis(1500),
+                    Some(_) => Duration::from_millis(3000),
+                    None => Duration::from_secs(5),
+                };
                 if let Ok(mut slot) = writer.lock() {
                     *slot = fresh;
                 }
-                std::thread::sleep(Duration::from_millis(1500));
+                std::thread::sleep(sleep_for);
             }
         });
         Self { info }

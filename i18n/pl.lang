@@ -261,3 +261,6 @@ Loading… = Wczytywanie…
 Refresh = Odśwież
 Plugin not found = Nie znaleziono wtyczki
 Could not load plugin = Nie udało się wczytać wtyczki
+Battery {n}% · charging · {m} min to full = Bateria {n}% · ładuje · do pełna {m} min
+Remove Widget = Usuń widget
+Move to {monitor} = Przenieś na {monitor}

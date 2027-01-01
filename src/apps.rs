@@ -367,7 +367,13 @@ fn icon_names_from(apps: &[DesktopApp]) -> HashMap<String, String> {
             .and_then(|path| path.file_stem())
             .and_then(|stem| stem.to_str())
         {
-            map.entry(stem.to_lowercase())
+            let stem = stem.to_lowercase();
+            map.entry(stem.clone()).or_insert_with(|| icon.to_owned());
+            map.entry(format!("{stem}.desktop"))
+                .or_insert_with(|| icon.to_owned());
+        }
+        if let Some(wm_class) = &app.wm_class {
+            map.entry(wm_class.to_lowercase())
                 .or_insert_with(|| icon.to_owned());
         }
         map.entry(icon.to_lowercase())

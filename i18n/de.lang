@@ -245,3 +245,6 @@ Loading… = Wird geladen…
 Refresh = Aktualisieren
 Plugin not found = Plugin nicht gefunden
 Could not load plugin = Plugin konnte nicht geladen werden
+Battery {n}% · charging · {m} min to full = Akku {n}% · lädt · voll in {m} Min.
+Remove Widget = Widget entfernen
+Move to {monitor} = Auf {monitor} verschieben

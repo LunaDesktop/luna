@@ -11,7 +11,7 @@ use std::process::Command;
 use libluna_core::desktop::{DesktopEntry, DesktopItemKind, DesktopPositions, DesktopSettings};
 use libluna_core::{Color, Point, Rect, Theme};
 use libluna_i18n::LunaI18n;
-use libluna_widgets::{paint_icon, IconName, PaintCtx};
+use libluna_widgets::{paint_icon, paint_named_icon, IconName, PaintCtx};
 
 /// Odstęp ikony od górnej krawędzi komórki.
 const ICON_TOP: f64 = 10.0;
@@ -208,6 +208,10 @@ pub fn paint(
             // Foldery na pulpicie są płaskim, maślanym katalogiem (jak w liście
             // plików), a nie kafelkiem aplikacji menedżera plików.
             libluna_widgets::icon::folder(ctx, t.colors.text, icon);
+        } else if item.entry.kind == DesktopItemKind::Shortcut
+            && paint_named_icon(ctx, item.entry.icon.as_deref(), icon)
+        {
+            // Skróty `.desktop` używają tej samej ikony co launcher, dock i taskbar.
         } else {
             paint_icon(ctx, icon_for_entry(&item.entry), icon, t.colors.text);
         }

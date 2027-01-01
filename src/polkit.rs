@@ -11,7 +11,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use libluna_core::style::weight;
@@ -44,6 +44,8 @@ pub struct AuthRequest {
 pub struct PolkitAgent {
     /// Żądania czekające na wyświetlenie okna (kolejność zgłoszeń).
     pub pending: Arc<Mutex<VecDeque<AuthRequest>>>,
+    /// Sygnał budzący wątek UI bez odpytywania co 50 ms.
+    pub wake: Arc<Condvar>,
     /// Kanały zakończenia kluczowane po cookie — jedno żądanie, jeden kanał.
     ///
     /// `BeginAuthentication` **musi** trwać do sprawdzenia hasła i wysłania
@@ -57,6 +59,17 @@ impl PolkitAgent {
     /// Bierze następne żądanie do wyświetlenia (FIFO).
     pub fn next_request(&self) -> Option<AuthRequest> {
         self.pending.lock().unwrap().pop_front()
+    }
+
+    /// Blokuje bez wybudzeń CPU do czasu pojawienia się kolejnego żądania (FIFO).
+    pub fn wait_request(&self) -> AuthRequest {
+        let mut queue = self.pending.lock().unwrap();
+        loop {
+            if let Some(req) = queue.pop_front() {
+                return req;
+            }
+            queue = self.wake.wait(queue).unwrap();
+        }
     }
 
     /// Czy żądanie o danym cookie nadal czeka na obsługę (nie anulowano go).
@@ -111,6 +124,7 @@ impl PolkitAgent {
             .unwrap()
             .insert(req.cookie.clone(), done_tx);
         self.pending.lock().unwrap().push_back(req);
+        self.wake.notify_one();
 
         // Blokujemy metodę D-Bus do czasu zakończenia autoryzacji. Dzięki temu
         // `polkitd` nie skasuje sesji, zanim helper wyśle `AuthenticationAgentResponse`.
@@ -655,6 +669,7 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new()));
         let agent = PolkitAgent {
             pending: Arc::clone(&pending),
+            wake: Arc::new(Condvar::new()),
             done: Arc::clone(&done),
         };
 
@@ -711,6 +726,7 @@ mod tests {
         let spawn_request = |cookie: &'static str| {
             let agent = PolkitAgent {
                 pending: Arc::clone(&pending),
+                wake: Arc::new(Condvar::new()),
                 done: Arc::clone(&done),
             };
             std::thread::spawn(move || {

@@ -36,6 +36,10 @@ The session launcher and desktop entries live in the monorepo `de/session/` dire
 
 ## Screenshots
 
+Luna desktop and launcher on Selene (live session, English UI):
+
+![Luna desktop and launcher](docs/images/demo-desktop-launcher.gif)
+
 ![Luna desktop](docs/images/luna-desktop.png)
 
 ![Luna panel](docs/images/luna-panel-idle.png)

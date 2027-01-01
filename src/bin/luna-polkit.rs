@@ -4,8 +4,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
 
 use luna::polkit::{register_agent, show_dialog, verify_agent_request, AuthRequest, PolkitAgent};
 
@@ -17,6 +16,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     println!("luna-polkit: start agenta uwierzytelniania Polkit");
     let pending: Arc<Mutex<VecDeque<AuthRequest>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let wake: Arc<Condvar> = Arc::new(Condvar::new());
     let done: Arc<Mutex<HashMap<String, std::sync::mpsc::Sender<()>>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
@@ -26,6 +26,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             object_path,
             PolkitAgent {
                 pending: Arc::clone(&pending),
+                wake: Arc::clone(&wake),
                 done: Arc::clone(&done),
             },
         )?
@@ -37,14 +38,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Osobny uchwyt do kolejki — agent D-Bus jest już własnością połączenia.
     let ui = PolkitAgent {
         pending: Arc::clone(&pending),
+        wake: Arc::clone(&wake),
         done: Arc::clone(&done),
     };
 
     loop {
-        let Some(req) = ui.next_request() else {
-            std::thread::sleep(Duration::from_millis(50));
-            continue;
-        };
+        let req = ui.wait_request();
         // Żądanie mogło zostać anulowane, zanim zdążyliśmy pokazać okno.
         if !ui.is_active(&req.cookie) {
             continue;

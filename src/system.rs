@@ -2,13 +2,35 @@
 //! Bluetooth (`bluetoothctl`), bateria (`/sys/class/power_supply`). Wartości są
 //! odpytywane w tle i podawane UI.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+
+/// Ostatni odczyt głośności współdzielony między `VolumeWatcher` i `system::spawn`,
+/// żeby dwa wątki nie uruchamiały równolegle `wpctl get-volume`.
+static LAST_VOLUME: OnceLock<Mutex<Option<(Instant, Option<(u8, bool)>)>>> = OnceLock::new();
+
+fn last_volume_cache() -> &'static Mutex<Option<(Instant, Option<(u8, bool)>)>> {
+    LAST_VOLUME.get_or_init(|| Mutex::new(None))
+}
+
+fn read_volume_cached(max_age: Duration) -> Option<(u8, bool)> {
+    if let Ok(guard) = last_volume_cache().lock() {
+        if let Some((at, val)) = *guard {
+            if at.elapsed() <= max_age {
+                return val;
+            }
+        }
+    }
+    read_volume()
+}
+
 /// Stan baterii.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BatteryStatus {
     /// Poziom naładowania w procentach.
     pub percent: u8,
@@ -16,6 +38,16 @@ pub struct BatteryStatus {
     pub charging: bool,
     /// Szacowany czas pracy na baterii (minuty); `None` gdy ładowanie/brak danych.
     pub minutes: Option<u32>,
+    /// Szacowany czas do pełnego naładowania (minuty); `None` gdy nie ładuje.
+    pub minutes_to_full: Option<u32>,
+    /// Kondycja baterii: pełna pojemność względem projektowej (procent).
+    pub health: Option<u8>,
+    /// Liczba cykli ładowania zgłoszona przez firmware.
+    pub cycles: Option<u32>,
+    /// Chwilowy pobór/ładowanie w watach.
+    pub power_watts: Option<f32>,
+    /// Temperatura baterii w °C.
+    pub temperature_c: Option<f32>,
 }
 
 /// Migawka stanu systemu (to, co pasek pokazuje naprawdę).
@@ -56,7 +88,11 @@ impl SystemStatus {
 
 /// Bieżąca głośność i wyciszenie domyślnego wyjścia (`(procent, wyciszone)`).
 pub fn read_volume() -> Option<(u8, bool)> {
-    volume()
+    let val = volume();
+    if let Ok(mut guard) = last_volume_cache().lock() {
+        *guard = Some((Instant::now(), val));
+    }
+    val
 }
 
 /// Bieżąca jasność ekranu w procentach (z `/sys/class/backlight`), gdy dostępna.
@@ -130,12 +166,35 @@ pub fn spawn() -> Shared {
         ..SystemStatus::default()
     }));
     let writer = Arc::clone(&shared);
-    std::thread::spawn(move || loop {
-        let fresh = SystemStatus::poll();
-        if let Ok(mut s) = writer.lock() {
-            *s = fresh;
+    std::thread::spawn(move || {
+        let user = user_name();
+        let mut cached_sink: Option<String> = None;
+        let mut last_vol: Option<(u8, bool)> = None;
+        let mut tick: u64 = 0;
+        loop {
+            let vol = read_volume_cached(Duration::from_millis(2000));
+            // `wpctl inspect` uruchamiamy na starcie, po zmianie głośności/wyciszenia
+            // albo co ~12 s — wyjście audio nie zmienia się co 2 sekundy.
+            if tick == 0 || tick % 4 == 0 || vol != last_vol {
+                cached_sink = audio_sink();
+                last_vol = vol;
+            }
+            let fresh = SystemStatus {
+                user: user.clone(),
+                volume: vol,
+                audio_sink: cached_sink.clone(),
+                wifi: wifi(),
+                bluetooth: bluetooth(),
+                power_profile: power_profile(),
+                battery: battery(),
+                brightness: read_brightness(),
+            };
+            if let Ok(mut s) = writer.lock() {
+                *s = fresh;
+            }
+            tick = tick.wrapping_add(1);
+            std::thread::sleep(Duration::from_secs(3));
         }
-        std::thread::sleep(Duration::from_secs(2));
     });
     shared
 }
@@ -150,20 +209,32 @@ pub fn spawn_light() -> Shared {
         ..SystemStatus::default()
     }));
     let writer = Arc::clone(&shared);
-    std::thread::spawn(move || loop {
-        let fresh = SystemStatus {
-            user: user_name(),
-            volume: read_volume(),
-            audio_sink: audio_sink(),
-            power_profile: power_profile(),
-            battery: battery(),
-            brightness: read_brightness(),
-            ..SystemStatus::default()
-        };
-        if let Ok(mut s) = writer.lock() {
-            *s = fresh;
+    std::thread::spawn(move || {
+        let user = user_name();
+        let mut cached_sink: Option<String> = None;
+        let mut last_vol: Option<(u8, bool)> = None;
+        let mut tick: u64 = 0;
+        loop {
+            let vol = read_volume_cached(Duration::from_millis(2000));
+            if tick == 0 || tick % 4 == 0 || vol != last_vol {
+                cached_sink = audio_sink();
+                last_vol = vol;
+            }
+            let fresh = SystemStatus {
+                user: user.clone(),
+                volume: vol,
+                audio_sink: cached_sink.clone(),
+                power_profile: power_profile(),
+                battery: battery(),
+                brightness: read_brightness(),
+                ..SystemStatus::default()
+            };
+            if let Ok(mut s) = writer.lock() {
+                *s = fresh;
+            }
+            tick = tick.wrapping_add(1);
+            std::thread::sleep(Duration::from_secs(3));
         }
-        std::thread::sleep(Duration::from_secs(2));
     });
     shared
 }
@@ -313,13 +384,55 @@ pub fn ppd_available() -> bool {
 }
 
 /// Bieżący profil zasilania (np. `balanced`, `power-saver`) albo `None`.
+///
+/// Preferuje bezpośredni odczyt D-Bus (`UPower.PowerProfiles` / `net.hadess.PowerProfiles`),
+/// bez forkowania `powerprofilesctl` co kilka sekund.
 fn power_profile() -> Option<String> {
+    if let Some(profile) = power_profile_dbus() {
+        return Some(profile);
+    }
     if !ppd_available() {
         return None;
     }
     run("powerprofilesctl", &["get"])
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
+}
+
+fn power_profile_dbus() -> Option<String> {
+    let conn = crate::dbus::system()?;
+    for (bus, path, iface) in [
+        (
+            "org.freedesktop.UPower.PowerProfiles",
+            "/org/freedesktop/UPower/PowerProfiles",
+            "org.freedesktop.UPower.PowerProfiles",
+        ),
+        (
+            "net.hadess.PowerProfiles",
+            "/net/hadess/PowerProfiles",
+            "net.hadess.PowerProfiles",
+        ),
+    ] {
+        let Ok(reply) = conn.call_method(
+            Some(bus),
+            path,
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &(iface, "ActiveProfile"),
+        ) else {
+            continue;
+        };
+        let Ok(val) = reply.body().deserialize::<OwnedValue>() else {
+            continue;
+        };
+        if let Ok(s) = <&str>::try_from(&val) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
 }
 
 /// Ustawia profil zasilania w `power-profiles-daemon`.
@@ -377,13 +490,14 @@ fn apply_volume(percent: u8) {
     let p = (percent as f64) / 100.0;
     // Wołane wyłącznie z wątku `luna-volume`. Czekamy na zakończenie `wpctl`,
     // żeby kolejne wartości nie biegły równolegle i nie nadpisywały się poza
-    // kolejnością (co objawia się przeskakiwaniem głośności).
-    let _ = Command::new("wpctl")
-        .env("LC_ALL", "C")
-        .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &format!("{p:.2}")])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    // kolejnością (co objawia się przeskakiwaniem głośności). Limit czasu chroni
+    // wątek przed wiecznym czekaniem na zawieszony PipeWire.
+    let value = format!("{p:.2}");
+    let _ = run_timeout(
+        "wpctl",
+        &["set-volume", "@DEFAULT_AUDIO_SINK@", &value],
+        Duration::from_millis(1500),
+    );
 }
 
 /// Zmienia głośność o `delta` procent (np. +5 lub -5).
@@ -395,15 +509,12 @@ pub fn adjust_volume(current: u8, delta: i8) -> u8 {
 
 /// Czy synchronizacja czasu (NTP) jest włączona w systemie.
 pub fn ntp_enabled() -> Option<bool> {
-    let output = Command::new("timedatectl")
-        .env("LC_ALL", "C")
-        .args(["show", "-p", "NTP", "--value"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    match String::from_utf8_lossy(&output.stdout).trim() {
+    let out = run_timeout(
+        "timedatectl",
+        &["show", "-p", "NTP", "--value"],
+        Duration::from_millis(1500),
+    )?;
+    match out.trim() {
         "yes" | "true" | "1" => Some(true),
         "no" | "false" | "0" => Some(false),
         _ => None,
@@ -415,7 +526,7 @@ fn spawn_cmd(program: &str, args: &[&str]) {
 }
 
 /// Uruchamia polecenie z limitem czasu (dla usług, które potrafią nie odpowiedzieć).
-fn run_timeout(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+pub(crate) fn run_timeout(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
     let mut child = Command::new(program)
         .env("LC_ALL", "C")
         .args(args)
@@ -424,6 +535,7 @@ fn run_timeout(program: &str, args: &[&str], timeout: Duration) -> Option<String
         .spawn()
         .ok()?;
     let start = Instant::now();
+    let mut polls = 0u32;
     loop {
         match child.try_wait().ok()? {
             Some(status) => {
@@ -438,7 +550,15 @@ fn run_timeout(program: &str, args: &[&str], timeout: Duration) -> Option<String
                 let _ = child.wait();
                 return None;
             }
-            None => std::thread::sleep(Duration::from_millis(10)),
+            None => {
+                polls = polls.saturating_add(1);
+                let step = if polls <= 4 {
+                    Duration::from_millis(2)
+                } else {
+                    Duration::from_millis(10)
+                };
+                std::thread::sleep(step);
+            }
         }
     }
 }
@@ -451,16 +571,10 @@ fn user_name() -> String {
 
 /// Uruchamia polecenie (bez locale, by pola `nmcli` były angielskie) i zwraca stdout.
 fn run(program: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(program)
-        .env("LC_ALL", "C")
-        .args(args)
-        .output()
-        .ok()?;
-    if out.status.success() {
-        Some(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        None
-    }
+    // Zawsze z limitem czasu: `wpctl` potrafi zawiesić się bez końca, gdy
+    // PipeWire nie odpowiada (np. po nieudanym starcie usługi) — wtedy
+    // zawieszałaby się cała aplikacja (Ustawienia startowały w tle) i panel.
+    run_timeout(program, args, Duration::from_millis(1500))
 }
 
 fn volume() -> Option<(u8, bool)> {
@@ -485,55 +599,148 @@ fn battery() -> Option<BatteryStatus> {
         if !entry.file_name().to_string_lossy().starts_with("BAT") {
             continue;
         }
-        let dir = entry.path();
-        let cap: u8 = std::fs::read_to_string(dir.join("capacity"))
-            .ok()?
-            .trim()
-            .parse()
-            .ok()?;
-        let status = std::fs::read_to_string(dir.join("status")).unwrap_or_default();
-        let status = status.trim();
-        let charging = matches!(status, "Charging" | "Full");
-        let minutes = if status == "Discharging" {
-            remaining_minutes(&dir)
-        } else {
-            None
-        };
-        return Some(BatteryStatus {
-            percent: cap,
-            charging,
-            minutes,
-        });
+        if let Some(status) = battery_from_dir(&entry.path()) {
+            return Some(status);
+        }
     }
     None
 }
 
+/// Reads one battery from its sysfs directory (`/sys/class/power_supply/BAT*`).
+fn battery_from_dir(dir: &Path) -> Option<BatteryStatus> {
+    let cap: u8 = std::fs::read_to_string(dir.join("capacity"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let status = std::fs::read_to_string(dir.join("status")).unwrap_or_default();
+    let status = status.trim();
+    let charging = matches!(status, "Charging" | "Full");
+    let minutes = if status == "Discharging" {
+        remaining_minutes(dir)
+    } else {
+        None
+    };
+    let minutes_to_full = if status == "Charging" {
+        minutes_until_full(dir)
+    } else {
+        None
+    };
+    let health = health_percent(dir);
+    let cycles = read_sysfs_u64(dir, "cycle_count")
+        .filter(|cycles| *cycles > 0)
+        .and_then(|cycles| u32::try_from(cycles).ok());
+    let power_watts = power_now_watts(dir);
+    let temperature_c = read_sysfs_u64(dir, "temp").map(|raw| (raw as f32) / 10.0);
+    Some(BatteryStatus {
+        percent: cap,
+        charging,
+        minutes,
+        minutes_to_full,
+        health,
+        cycles,
+        power_watts,
+        temperature_c,
+    })
+}
+
+fn read_sysfs_u64(dir: &Path, name: &str) -> Option<u64> {
+    std::fs::read_to_string(dir.join(name))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Kondycja baterii: pełna pojemność / pojemność projektowa (procent).
+fn health_percent(dir: &Path) -> Option<u8> {
+    let pairs = [
+        ("energy_full", "energy_full_design"),
+        ("charge_full", "charge_full_design"),
+    ];
+    for (full, design) in pairs {
+        if let (Some(full), Some(design)) =
+            (read_sysfs_u64(dir, full), read_sysfs_u64(dir, design))
+        {
+            if design > 0 {
+                let percent = (full.saturating_mul(100) / design).clamp(1, 100);
+                return Some(percent as u8);
+            }
+        }
+    }
+    None
+}
+
+/// Chwilowa moc w watach (`power_now` w µW albo `current_now` × `voltage_now`).
+fn power_now_watts(dir: &Path) -> Option<f32> {
+    if let Some(power) = read_sysfs_u64(dir, "power_now") {
+        return Some(power as f32 / 1_000_000.0);
+    }
+    let current = read_sysfs_u64(dir, "current_now")?;
+    let voltage = read_sysfs_u64(dir, "voltage_now")?;
+    Some((current as f64 * voltage as f64 / 1e12) as f32)
+}
+
 /// Szacuje pozostały czas pracy na baterii (minuty) z `energy_*` lub `charge_*`.
 fn remaining_minutes(dir: &Path) -> Option<u32> {
-    let read = |name: &str| -> Option<u64> {
-        std::fs::read_to_string(dir.join(name))
-            .ok()?
-            .trim()
-            .parse()
-            .ok()
-    };
-    if let (Some(now), Some(rate)) = (read("energy_now"), read("power_now")) {
+    if let (Some(now), Some(rate)) = (
+        read_sysfs_u64(dir, "energy_now"),
+        read_sysfs_u64(dir, "power_now"),
+    ) {
         if rate > 0 {
             return Some((now.saturating_mul(60) / rate) as u32);
         }
     }
-    if let (Some(now), Some(rate)) = (read("charge_now"), read("current_now")) {
+    if let (Some(now), Some(rate)) = (
+        read_sysfs_u64(dir, "charge_now"),
+        read_sysfs_u64(dir, "current_now"),
+    ) {
         if rate > 0 {
             return Some((now.saturating_mul(60) / rate) as u32);
+        }
+    }
+    None
+}
+
+/// Szacuje czas do pełnego naładowania (minuty); najpierw z `time_to_full_*`.
+fn minutes_until_full(dir: &Path) -> Option<u32> {
+    for name in ["time_to_full_now", "time_to_full_avg"] {
+        if let Some(minutes) = read_sysfs_u64(dir, name) {
+            if minutes > 0 {
+                return Some(minutes as u32);
+            }
+        }
+    }
+    if let (Some(full), Some(now), Some(rate)) = (
+        read_sysfs_u64(dir, "energy_full"),
+        read_sysfs_u64(dir, "energy_now"),
+        read_sysfs_u64(dir, "power_now"),
+    ) {
+        if rate > 0 {
+            return Some((full.saturating_sub(now).saturating_mul(60) / rate) as u32);
+        }
+    }
+    if let (Some(full), Some(now), Some(rate)) = (
+        read_sysfs_u64(dir, "charge_full"),
+        read_sysfs_u64(dir, "charge_now"),
+        read_sysfs_u64(dir, "current_now"),
+    ) {
+        if rate > 0 {
+            return Some((full.saturating_sub(now).saturating_mul(60) / rate) as u32);
         }
     }
     None
 }
 
 /// Odczytuje adapter Bluetooth: `(włączony, liczba podłączonych urządzeń)`.
+///
+/// Preferuje bezpośredni odczyt D-Bus z `org.bluez` (zero forkowania `bluetoothctl`).
 fn bluetooth() -> Option<(bool, usize)> {
     if !bluetooth_available() {
         return None;
+    }
+    if let Some(state) = bluetooth_dbus() {
+        return Some(state);
     }
     let timeout = Duration::from_millis(1200);
     let show = run_timeout("bluetoothctl", &["show"], timeout)?;
@@ -546,6 +753,47 @@ fn bluetooth() -> Option<(bool, usize)> {
         })
         .unwrap_or(0);
     Some((powered, connected))
+}
+
+type ManagedObjects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
+
+fn bluetooth_dbus() -> Option<(bool, usize)> {
+    let conn = crate::dbus::system()?;
+    let reply = conn
+        .call_method(
+            Some("org.bluez"),
+            "/",
+            Some("org.freedesktop.DBus.ObjectManager"),
+            "GetManagedObjects",
+            &(),
+        )
+        .ok()?;
+    let objects: ManagedObjects = reply.body().deserialize().ok()?;
+    let mut has_adapter = false;
+    let mut powered = false;
+    let mut connected = 0usize;
+    for interfaces in objects.values() {
+        if let Some(adapter) = interfaces.get("org.bluez.Adapter1") {
+            has_adapter = true;
+            if adapter
+                .get("Powered")
+                .and_then(|v| bool::try_from(v).ok())
+                .unwrap_or(false)
+            {
+                powered = true;
+            }
+        }
+        if let Some(device) = interfaces.get("org.bluez.Device1") {
+            if device
+                .get("Connected")
+                .and_then(|v| bool::try_from(v).ok())
+                .unwrap_or(false)
+            {
+                connected += 1;
+            }
+        }
+    }
+    has_adapter.then_some((powered, connected))
 }
 
 /// Opis domyślnego wyjścia audio (`node.description` z `wpctl inspect`).
@@ -582,6 +830,36 @@ mod tests {
         assert_eq!(parse_volume("Volume: 0.40 [MUTED]\n"), Some((40, true)));
         assert_eq!(parse_volume("Volume: 1.00\n"), Some((100, false)));
         assert_eq!(parse_volume("Nieoczekiwane\n"), None);
+    }
+
+    #[test]
+    fn reads_battery_health_cycles_power_and_temperature() {
+        let dir = std::env::temp_dir().join(format!("luna-bat-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("capacity"), "82\n").unwrap();
+        std::fs::write(dir.join("status"), "Discharging\n").unwrap();
+        std::fs::write(dir.join("energy_full"), "50000000\n").unwrap();
+        std::fs::write(dir.join("energy_full_design"), "60000000\n").unwrap();
+        std::fs::write(dir.join("energy_now"), "41000000\n").unwrap();
+        std::fs::write(dir.join("power_now"), "10000000\n").unwrap();
+        std::fs::write(dir.join("cycle_count"), "120\n").unwrap();
+        std::fs::write(dir.join("temp"), "315\n").unwrap();
+        let status = battery_from_dir(&dir).unwrap();
+        assert_eq!(status.percent, 82);
+        assert!(!status.charging);
+        assert_eq!(status.minutes, Some(246));
+        assert_eq!(status.minutes_to_full, None);
+        assert_eq!(status.health, Some(83));
+        assert_eq!(status.cycles, Some(120));
+        assert_eq!(status.power_watts, Some(10.0));
+        assert_eq!(status.temperature_c, Some(31.5));
+
+        std::fs::write(dir.join("status"), "Charging\n").unwrap();
+        let charging = battery_from_dir(&dir).unwrap();
+        assert!(charging.charging);
+        assert_eq!(charging.minutes, None);
+        assert_eq!(charging.minutes_to_full, Some(54));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
